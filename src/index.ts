@@ -599,8 +599,8 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     return
   }
 
-  // Link / unlink the WhatsApp device from the UI, so the terminal is no longer
-  // the only place where the connection can be opened or closed.
+  // Link / unlink the WhatsApp device from the UI (the only place: the QR is
+  // never printed to the terminal).
   if (req.method === 'POST' && ['/api/connect', '/api/disconnect', '/api/unlink'].includes(url.pathname)) {
     const parsed = await readBotJson(req, res)
     if (!parsed) return

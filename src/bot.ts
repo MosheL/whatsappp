@@ -10,7 +10,6 @@ import {
   makeWASocket,
   proto
 } from '@whiskeysockets/baileys'
-import qrcode from 'qrcode-terminal'
 import sharp from 'sharp'
 import type { WAMessage } from '@whiskeysockets/baileys'
 import type { WAMessageKey, WAUrlInfo } from '@whiskeysockets/baileys/lib/Types/Message.js'
@@ -2511,8 +2510,8 @@ export class Bot {
         this.connection = 'qr'
         this.qr = qr
         this.emitStatus()
-        console.log(`${this.label}: scan QR`)
-        qrcode.generate(qr, { small: true })
+        // The QR is rendered by the web UI (sidebar); nothing to print in the terminal.
+        console.log(`${this.label}: waiting for the QR scan in the web UI`)
       }
 
       if (connection === 'open') {

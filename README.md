@@ -215,8 +215,9 @@ docker compose up    # Server + Redis + UI
 ```
 
 ### Link / unlink from the UI
-Linking no longer requires the terminal. The sidebar status strip shows the
-current WhatsApp state of the selected account and offers:
+Linking happens only in the web UI — nothing is printed to the terminal. The
+sidebar status strip shows the current WhatsApp state of the selected account
+and offers:
 
 | State | Control | Effect |
 |-------|---------|--------|
@@ -227,8 +228,8 @@ current WhatsApp state of the selected account and offers:
 | any | **בטל קישור** (when linked) | Logs the device out on WhatsApp's side (`remove companion device`) and wipes its stored session + caches |
 
 These map to `POST /api/connect`, `POST /api/disconnect` and `POST /api/unlink`
-(`{ "bot": "bot1" }`), so the connection can also be driven over HTTP. The QR is
-still printed to the terminal for headless setups.
+(`{ "bot": "bot1" }`), so the connection can also be driven over HTTP (headless
+setups: call `/api/connect` and read `qr` from `/api/session`).
 
 The choice is stored in Redis (`ui:{authKey}:connection-enabled`), so a UI
 disconnect survives a restart. On a fresh account the server follows

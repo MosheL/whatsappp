@@ -176,7 +176,7 @@ button {
   padding: 14px 16px;
 }
 
-/* WhatsApp link state + connect/disconnect controls (the terminal is optional) */
+/* WhatsApp link state + connect/disconnect controls */
 .wa-connection { align-items: center; background: #f2f7f5; border-bottom: 1px solid #d8dee4; display: flex; gap: 8px; padding: 7px 12px }
 .wa-connection.pending { background: #fff8e6; border-bottom-color: #ead49b }
 .wa-connection.off { background: #fdf3f2; border-bottom-color: #f0d5d2 }
