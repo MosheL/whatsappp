@@ -88,6 +88,94 @@ const GROUP_METADATA_CACHE_MS = Number(process.env.UI_GROUP_METADATA_CACHE_MS ||
 const LINK_PREVIEW_TIMEOUT_MS = Number(process.env.UI_LINK_PREVIEW_TIMEOUT_MS || 5000)
 const LINK_PREVIEW_CACHE_MS = Number(process.env.UI_LINK_PREVIEW_CACHE_MS || 2 * 60 * 1000)
 
+// WhatsApp rejects clients whose WA Web revision is too old with a stream failure
+// `<failure reason="405">` ("Connection Failure"), so the revision must be kept fresh.
+type WAVersion = [number, number, number]
+const WA_WEB_VERSION_OVERRIDE = (process.env.WA_WEB_VERSION || '').trim()
+const WA_WEB_VERSION_CACHE_MS = Number(process.env.WA_WEB_VERSION_CACHE_MS || 60 * 60 * 1000)
+const WA_WEB_VERSION_TIMEOUT_MS = Number(process.env.WA_WEB_VERSION_TIMEOUT_MS || 10000)
+/** Last revision known to be accepted, used when both the live lookup and Baileys' fetch fail. */
+const WA_WEB_VERSION_FALLBACK: WAVersion = [2, 3000, 1056658690]
+const RECONNECT_BASE_DELAY_MS = Number(process.env.WA_RECONNECT_BASE_DELAY_MS || 5000)
+const RECONNECT_MAX_DELAY_MS = Number(process.env.WA_RECONNECT_MAX_DELAY_MS || 5 * 60 * 1000)
+
+let cachedWaVersion: { version: WAVersion, source: string, at: number } | undefined
+
+function parseWaVersion(raw: string): WAVersion | undefined {
+  const parts = raw.split(/[.\s]+/).filter(Boolean).map(Number)
+  if (parts.some(part => !Number.isFinite(part) || part < 0)) return undefined
+  if (parts.length === 3) return [parts[0], parts[1], parts[2]]
+  if (parts.length === 1) return [2, 3000, parts[0]]
+  return undefined
+}
+
+// The WA Web build revision lives in sw.js (`"client_revision\":<n>`) and is what they
+// bump when a client version stops being accepted, so read it instead of trusting a pin.
+async function fetchWaWebRevision(): Promise<number | undefined> {
+  const response = await fetch('https://web.whatsapp.com/sw.js', {
+    signal: AbortSignal.timeout(WA_WEB_VERSION_TIMEOUT_MS),
+    headers: { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126.0.0.0' }
+  })
+  if (!response.ok || !response.body) return undefined
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let text = ''
+  let received = 0
+  try {
+    // client_revision sits in the header of the file; no need to buffer the whole thing.
+    while (received < 1024 * 1024) {
+      const { done, value } = await reader.read()
+      if (done) break
+      received += value.byteLength
+      text += decoder.decode(value, { stream: true })
+      const match = text.match(/client_revision\\?":(\d{6,})/)
+      if (match) return Number(match[1])
+    }
+  } finally {
+    await reader.cancel().catch(() => {})
+  }
+  return undefined
+}
+
+async function resolveWaVersion(): Promise<WAVersion> {
+  if (WA_WEB_VERSION_OVERRIDE) {
+    const overridden = parseWaVersion(WA_WEB_VERSION_OVERRIDE)
+    if (overridden) {
+      cachedWaVersion = { version: overridden, source: 'WA_WEB_VERSION', at: Date.now() }
+      return overridden
+    }
+    console.error(`ignoring invalid WA_WEB_VERSION "${WA_WEB_VERSION_OVERRIDE}" (expected e.g. 2.3000.1056658690)`)
+  }
+
+  if (cachedWaVersion && Date.now() - cachedWaVersion.at < WA_WEB_VERSION_CACHE_MS) return cachedWaVersion.version
+
+  let version: WAVersion | undefined
+  let source = 'web.whatsapp.com/sw.js'
+  try {
+    const revision = await fetchWaWebRevision()
+    if (revision) version = [2, 3000, revision]
+  } catch (error: any) {
+    console.error('failed fetching WA Web revision, falling back', error?.message || error)
+  }
+
+  if (!version) {
+    try {
+      const latest = await fetchLatestBaileysVersion()
+      version = latest.version as WAVersion
+      source = latest.isLatest ? 'baileys master' : 'baileys bundled'
+    } catch {}
+  }
+
+  if (!version) {
+    version = WA_WEB_VERSION_FALLBACK
+    source = 'built-in fallback'
+  }
+
+  cachedWaVersion = { version, source, at: Date.now() }
+  console.log(`WA Web version is now ${version.join('.')} (source ${source})`)
+  return version
+}
+
 export function linkPreviewUrlFromText(text: string): { matchedText: string, fetchUrl: string } | undefined {
   const matchedText = text.match(/(?:https?:\/\/|www\.)[^\s<>"']+/i)?.[0]
   if (!matchedText) return undefined
@@ -210,6 +298,7 @@ export class Bot {
   chatSettingsSyncKey: string
   currentWait: NodeJS.Timeout | undefined
   disconnectTime = 0
+  reconnectAttempts = 0
   statusTimer: NodeJS.Timeout | undefined
   transcriptionCache: Map<string, string>
   linkPreviewCache: Map<string, { expiresAt: number, promise: Promise<WAUrlInfo | undefined> }>
@@ -2275,7 +2364,7 @@ export class Bot {
   // -------- Socket lifecycle --------
 
   async startSock() {
-    const version = (await fetchLatestBaileysVersion()).version
+    const version = await resolveWaVersion()
     const sock = makeWASocket({
       version,
       auth: this.state,
@@ -2302,6 +2391,7 @@ export class Bot {
         this.id = sock.user?.id || this.id
         this.connection = 'open'
         this.qr = ''
+        this.reconnectAttempts = 0
         this.emitStatus()
         this.syncExistingChatSettings().catch(() => {})
         console.log(`${this.label}: connected to WhatsApp`)
@@ -2347,8 +2437,21 @@ export class Bot {
           }
         }
 
+        if (Number(status) === 405) {
+          // Server says our WA Web revision is expired: drop the cached one so the
+          // next attempt re-reads it (React/<WA_WEB_VERSION> can force a good value).
+          cachedWaVersion = undefined
+          console.warn(`${this.label}: 405 Connection Failure — WhatsApp rejected WA Web version ${version.join('.')} as outdated. Set WA_WEB_VERSION (e.g. "2.3000.${WA_WEB_VERSION_FALLBACK[2]}") or upgrade @whiskeysockets/baileys.`)
+        }
+
+        this.reconnectAttempts += 1
+        const delay = shouldLogout
+          ? RECONNECT_BASE_DELAY_MS
+          : Math.min(RECONNECT_MAX_DELAY_MS, RECONNECT_BASE_DELAY_MS * 2 ** (this.reconnectAttempts - 1)) + Math.floor(Math.random() * 1000)
+        console.log(`${this.label}: reconnecting in ${delay}ms (attempt ${this.reconnectAttempts}, status ${status})`)
+
         if (this.currentWait) clearTimeout(this.currentWait)
-        this.currentWait = setTimeout(() => this.startSock(), 5000)
+        this.currentWait = setTimeout(() => this.startSock(), delay)
       }
     })
 
