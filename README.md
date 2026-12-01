@@ -228,6 +228,11 @@ docker compose up    # Server + Redis + UI
 | `UI_RESUME_REFRESH_DELAY_MS` | `3s` | Delay before refreshing after reconnect (allows history sync/read receipts to settle) |
 | `SYNC_FULL_HISTORY` | `true` | Request full history on connect |
 | `WA_QUERY_TIMEOUT_MS` | `180s` | Query timeout |
+| `WA_WEB_VERSION` | live `web.whatsapp.com` revision | Pin the WhatsApp Web client version, e.g. `2.3000.1056658690`. Set it when WhatsApp answers `405 Connection Failure` (client outdated) |
+| `WA_WEB_VERSION_CACHE_MS` | `1h` | How long a resolved WA Web version is reused before re-reading `web.whatsapp.com/sw.js` |
+| `WA_WEB_VERSION_TIMEOUT_MS` | `10s` | Timeout for that version lookup |
+| `WA_RECONNECT_BASE_DELAY_MS` | `5s` | First reconnect delay; doubles per failed attempt |
+| `WA_RECONNECT_MAX_DELAY_MS` | `5min` | Reconnect delay ceiling |
 | `TRANSCRIBE_URL` | empty | Full transcription endpoint URL (wins over host/port) |
 | `TRANSCRIBE_HOST` | `REDIS_HOST` | Transcription server host |
 | `TRANSCRIBE_PORT` | `8000` | Transcription server port |

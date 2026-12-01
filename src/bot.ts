@@ -1,7 +1,7 @@
 import {
   DisconnectReason,
   downloadMediaMessage,
-  fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   generateWAMessageFromContent,
   getUrlInfo,
   initAuthCreds,
@@ -109,34 +109,6 @@ function parseWaVersion(raw: string): WAVersion | undefined {
   return undefined
 }
 
-// The WA Web build revision lives in sw.js (`"client_revision\":<n>`) and is what they
-// bump when a client version stops being accepted, so read it instead of trusting a pin.
-async function fetchWaWebRevision(): Promise<number | undefined> {
-  const response = await fetch('https://web.whatsapp.com/sw.js', {
-    signal: AbortSignal.timeout(WA_WEB_VERSION_TIMEOUT_MS),
-    headers: { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126.0.0.0' }
-  })
-  if (!response.ok || !response.body) return undefined
-  const reader = response.body.getReader()
-  const decoder = new TextDecoder()
-  let text = ''
-  let received = 0
-  try {
-    // client_revision sits in the header of the file; no need to buffer the whole thing.
-    while (received < 1024 * 1024) {
-      const { done, value } = await reader.read()
-      if (done) break
-      received += value.byteLength
-      text += decoder.decode(value, { stream: true })
-      const match = text.match(/client_revision\\?":(\d{6,})/)
-      if (match) return Number(match[1])
-    }
-  } finally {
-    await reader.cancel().catch(() => {})
-  }
-  return undefined
-}
-
 async function resolveWaVersion(): Promise<WAVersion> {
   if (WA_WEB_VERSION_OVERRIDE) {
     const overridden = parseWaVersion(WA_WEB_VERSION_OVERRIDE)
@@ -149,26 +121,14 @@ async function resolveWaVersion(): Promise<WAVersion> {
 
   if (cachedWaVersion && Date.now() - cachedWaVersion.at < WA_WEB_VERSION_CACHE_MS) return cachedWaVersion.version
 
-  let version: WAVersion | undefined
-  let source = 'web.whatsapp.com/sw.js'
-  try {
-    const revision = await fetchWaWebRevision()
-    if (revision) version = [2, 3000, revision]
-  } catch (error: any) {
-    console.error('failed fetching WA Web revision, falling back', error?.message || error)
-  }
-
-  if (!version) {
-    try {
-      const latest = await fetchLatestBaileysVersion()
-      version = latest.version as WAVersion
-      source = latest.isLatest ? 'baileys master' : 'baileys bundled'
-    } catch {}
-  }
-
-  if (!version) {
-    version = WA_WEB_VERSION_FALLBACK
-    source = 'built-in fallback'
+  // Live revision from web.whatsapp.com/sw.js — the one WhatsApp enforces. Unlike
+  // fetchLatestBaileysVersion() this does not depend on Baileys' repo being up to date.
+  const live = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(WA_WEB_VERSION_TIMEOUT_MS) })
+    .catch(error => ({ version: undefined, isLatest: false, error }))
+  const version: WAVersion = live.isLatest && live.version ? live.version : WA_WEB_VERSION_FALLBACK
+  const source = live.isLatest ? 'web.whatsapp.com/sw.js' : 'built-in fallback'
+  if (!live.isLatest) {
+    console.error('could not read live WA Web revision, using built-in fallback', live.error?.message || live.error || 'unknown error')
   }
 
   cachedWaVersion = { version, source, at: Date.now() }
@@ -2439,9 +2399,9 @@ export class Bot {
 
         if (Number(status) === 405) {
           // Server says our WA Web revision is expired: drop the cached one so the
-          // next attempt re-reads it (React/<WA_WEB_VERSION> can force a good value).
+          // next attempt re-reads it (WA_WEB_VERSION can force a known-good value).
           cachedWaVersion = undefined
-          console.warn(`${this.label}: 405 Connection Failure — WhatsApp rejected WA Web version ${version.join('.')} as outdated. Set WA_WEB_VERSION (e.g. "2.3000.${WA_WEB_VERSION_FALLBACK[2]}") or upgrade @whiskeysockets/baileys.`)
+          console.warn(`${this.label}: 405 Connection Failure — WhatsApp rejected WA Web version ${version.join('.')} as outdated. Retrying with a freshly resolved revision; if it keeps failing set WA_WEB_VERSION to the client_revision from https://web.whatsapp.com/sw.js or upgrade @whiskeysockets/baileys.`)
         }
 
         this.reconnectAttempts += 1
