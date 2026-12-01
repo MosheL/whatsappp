@@ -1640,3 +1640,125 @@ test('editMessage refuses expired edits without sending or patching', async () =
   assert.equal(sent.length, 0)
   assert.equal(patched.length, 0)
 })
+
+// -------- Connect / disconnect from the UI --------
+
+function lifecycleBot(overrides: Record<string, any> = {}) {
+  const events: any[] = []
+  const saved: string[] = []
+  const calls: string[] = []
+  const emitter = {
+    emit: (_name: string, payload: any) => events.push(payload),
+    on: () => emitter
+  }
+  const bot: any = Object.assign(Object.create(Bot.prototype), {
+    label: 'test',
+    authKey: 'auth',
+    id: '',
+    botId: 'bot1',
+    enabled: true,
+    connection: 'open',
+    qr: 'qr-payload',
+    reconnectAttempts: 3,
+    currentWait: undefined,
+    state: { creds: { registered: true } },
+    chats: new Map(),
+    messages: new Map(),
+    contacts: new Map(),
+    events: emitter,
+    redis: {
+      set: async (key: string, value: string) => { saved.push(`${key}=${value}`) },
+      get: async () => null
+    },
+    connectionEnabledKey: 'ui:auth:connection-enabled',
+    async startSock() { calls.push('startSock') },
+    async purgeAccountData() { calls.push('purge') },
+    sock: {
+      end: async () => { calls.push('end') },
+      logout: async () => { calls.push('logout') }
+    }
+  }, overrides)
+  return { bot, calls, saved, events }
+}
+
+test('disconnect stops the socket, keeps the session and persists the choice', async () => {
+  const { bot, calls, saved, events } = lifecycleBot()
+  const status = await Bot.prototype.disconnect.call(bot)
+
+  assert.deepEqual(calls, ['end'])
+  assert.equal(status.connection, 'disconnected')
+  assert.equal(bot.enabled, false)
+  assert.equal(bot.qr, '')
+  assert.equal(bot.sock, undefined)
+  assert.deepEqual(saved, ['ui:auth:connection-enabled=0'])
+  assert.deepEqual(events.map(event => event.status.connection), ['disconnected'])
+  assert.equal(events[0].status.linked, true, 'a UI disconnect keeps the linked session')
+})
+
+test('disconnect is a no-op when no socket is open', async () => {
+  const { bot, calls } = lifecycleBot({ sock: undefined, connection: 'disconnected' })
+  const status = await Bot.prototype.disconnect.call(bot)
+  assert.deepEqual(calls, [])
+  assert.equal(status.connection, 'disconnected')
+})
+
+test('connect opens one socket and persists the choice', async () => {
+  const { bot, calls, saved, events } = lifecycleBot({ connection: 'disconnected', sock: undefined })
+  const status = await Bot.prototype.connect.call(bot)
+  assert.deepEqual(calls, ['startSock'])
+  assert.deepEqual(saved, ['ui:auth:connection-enabled=1'])
+  assert.equal(status.connection, 'connecting')
+  assert.equal(events[0].status.connection, 'connecting')
+})
+
+test('connect does not reopen a socket that is already online', async () => {
+  const { bot, calls } = lifecycleBot({ connection: 'open' })
+  const status = await Bot.prototype.connect.call(bot)
+  assert.deepEqual(calls, [])
+  assert.equal(status.connection, 'open')
+})
+
+test('unlink logs the device out, purges the session and saves nothing for later', async () => {
+  const { bot, calls, saved } = lifecycleBot({ connection: 'open' })
+  const status = await Bot.prototype.unlink.call(bot)
+  // logout removes the companion device; purge wipes creds + cached chats;
+  // the disabled flag is persisted only after the purge (which deletes ui:* keys).
+  assert.deepEqual(calls, ['logout', 'end', 'purge'])
+  assert.deepEqual(saved, ['ui:auth:connection-enabled=0'])
+  assert.equal(status.connection, 'disconnected')
+  assert.equal(bot.enabled, false)
+  assert.equal(bot.sock, undefined)
+})
+
+test('unlink still clears the session when the socket logout throws', async () => {
+  const { bot, calls, saved } = lifecycleBot({
+    sock: {
+      logout: async () => { calls.push('logout'); throw new Error('socket closed') },
+      end: async () => { calls.push('end') }
+    }
+  })
+  const status = await Bot.prototype.unlink.call(bot)
+  assert.deepEqual(calls, ['logout', 'end', 'purge'])
+  assert.deepEqual(saved, ['ui:auth:connection-enabled=0'])
+  assert.equal(status.connection, 'disconnected')
+})
+
+test('restoreEnabled follows the persisted UI choice and the WA_AUTO_CONNECT default', async () => {
+  const enabled = lifecycleBot()
+  enabled.bot.redis.get = async () => '0'
+  assert.equal(await Bot.prototype.restoreEnabled.call(enabled.bot), false)
+
+  enabled.bot.redis.get = async () => '1'
+  assert.equal(await Bot.prototype.restoreEnabled.call(enabled.bot), true)
+
+  // No choice stored yet (fresh install) and Redis unreachable: auto-connect.
+  enabled.bot.redis.get = async () => { throw new Error('redis down') }
+  assert.equal(await Bot.prototype.restoreEnabled.call(enabled.bot), true)
+})
+
+test('status reports whether the account is linked', () => {
+  const { bot } = lifecycleBot({ sock: undefined })
+  assert.equal(bot.status().linked, true)
+  bot.state = { creds: { registered: false } }
+  assert.equal(bot.status().linked, false)
+})

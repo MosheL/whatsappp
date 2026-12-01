@@ -44,6 +44,25 @@ async function messages(bot: string) {
   return Array.isArray(data.messages) ? data.messages : []
 }
 
+async function sessionBots() {
+  const session = await api('/api/session')
+  return new Map<string, any>((session.bots || []).map((bot: any) => [bot.id, bot]))
+}
+
+/** The UI may have left a bot disconnected on purpose; bring it back over the API. */
+async function ensureConnected(bot: string) {
+  const status = (await sessionBots()).get(bot)
+  assert.ok(status, `unknown bot ${bot}`)
+  if (status.connection !== 'open') await post('/api/connect', { bot })
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const current = (await sessionBots()).get(bot)
+    if (current?.connection === 'open') return
+    await new Promise(resolve => setTimeout(resolve, 1000))
+  }
+  throw new Error(`Timed out waiting for ${bot} to connect (is its session linked? later runs must send a message from that phone)`)
+}
+
 async function waitForMessage(bot: string, predicate: (message: any) => boolean, description: string) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
@@ -60,12 +79,10 @@ test('live WhatsApp group flow between two phones', { timeout: timeoutMs * 5 }, 
     assert.equal(login.token, undefined)
     assert.match(sessionCookie, /^wa_ui_session=/)
 
-    const session = await api('/api/session')
-    const bots = new Map((session.bots || []).map((bot: any) => [bot.id, bot]))
-    assert.equal(bots.get(senderBot)?.connection, 'open', `${senderBot} must be connected`)
-    assert.equal(bots.get(receiverBot)?.connection, 'open', `${receiverBot} must be connected`)
+    // Idempotent: a UI disconnect is undone here instead of failing the run.
+    await ensureConnected(senderBot)
+    await ensureConnected(receiverBot)
   })
-
   const firstText = `[E2E ${runId}] phone 1 to group`
   const replyText = `[E2E ${runId}] phone 2 reply`
   let firstMessage: any

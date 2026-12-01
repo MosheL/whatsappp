@@ -197,6 +197,7 @@ ui:{authKey}:message-index:{jid}   → SortedSet: messageId → timestamp
 ui:{authKey}:message:{base64}      → String: JSON UiMessage
 ui:{authKey}:media:{base64}        → Buffer: media file bytes
 ui:{authKey}:chat-settings-sync    → String: last sync timestamp
+ui:{authKey}:connection-enabled    → String: '1' | '0' — UI connect/disconnect choice (missing = WA_AUTO_CONNECT)
 ui:{authKey}:group-metadata-fetched:{jid} → NX lock for cache
 ```
 
@@ -212,6 +213,26 @@ npm run dev:client   # Vite dev server for UI
 ```bash
 docker compose up    # Server + Redis + UI
 ```
+
+### Link / unlink from the UI
+Linking no longer requires the terminal. The sidebar status strip shows the
+current WhatsApp state of the selected account and offers:
+
+| State | Control | Effect |
+|-------|---------|--------|
+| `open` | **התנתק** | Closes the socket and stops reconnecting; the linked session is kept, so **התחבר** resumes without a QR scan |
+| `qr` | (QR is rendered in the sidebar) | Scan it with *WhatsApp → מכשירים מקושרים → קישור מכשיר*; **התנתק** aborts the wait |
+| `close` | **התנתק** | Cancels the reconnect backoff instead of waiting for the next attempt |
+| `disconnected` | **התחבר** / **קשר מכשיר** | Reopens the socket; an unlinked account gets a fresh QR |
+| any | **בטל קישור** (when linked) | Logs the device out on WhatsApp's side (`remove companion device`) and wipes its stored session + caches |
+
+These map to `POST /api/connect`, `POST /api/disconnect` and `POST /api/unlink`
+(`{ "bot": "bot1" }`), so the connection can also be driven over HTTP. The QR is
+still printed to the terminal for headless setups.
+
+The choice is stored in Redis (`ui:{authKey}:connection-enabled`), so a UI
+disconnect survives a restart. On a fresh account the server follows
+`WA_AUTO_CONNECT` (`true` by default) and opens a socket at boot.
 
 ### Environment variables
 | Variable | Default | Description |
@@ -233,6 +254,8 @@ docker compose up    # Server + Redis + UI
 | `WA_WEB_VERSION_TIMEOUT_MS` | `10s` | Timeout for that version lookup |
 | `WA_RECONNECT_BASE_DELAY_MS` | `5s` | First reconnect delay; doubles per failed attempt |
 | `WA_RECONNECT_MAX_DELAY_MS` | `5min` | Reconnect delay ceiling |
+| `WA_AUTO_CONNECT` | `true` | Open a WhatsApp socket at startup. `false` = stay disconnected until **התחבר** is pressed (the UI choice in Redis wins over this) |
+| `WA_LOGOUT_TIMEOUT_MS` | `5s` | Cap on the "unlink this device" request made by **בטל קישור**, so a stalled socket cannot hang the API call |
 | `TRANSCRIBE_URL` | empty | Full transcription endpoint URL (wins over host/port) |
 | `TRANSCRIBE_HOST` | `REDIS_HOST` | Transcription server host |
 | `TRANSCRIBE_PORT` | `8000` | Transcription server port |
@@ -248,6 +271,9 @@ docker compose up    # Server + Redis + UI
 | Method | Path | Description |
 |--------|------|-------------|
 | POST | `/api/login` | Authenticate with password |
+| POST | `/api/connect` | Connect the WhatsApp socket `{ bot }` (shows a QR when the account is not linked) |
+| POST | `/api/disconnect` | Close the socket and stop reconnecting, keeping the linked session `{ bot }` |
+| POST | `/api/unlink` | Log the device out of WhatsApp and drop its stored session/caches `{ bot }` |
 | POST | `/send` | External text send integration; requires `X-API-Key` |
 | POST | `/api/sync-messages` | Fetch older messages for a chat |
 | POST | `/api/mark-read` | Mark chat as read |

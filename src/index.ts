@@ -599,6 +599,21 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     return
   }
 
+  // Link / unlink the WhatsApp device from the UI, so the terminal is no longer
+  // the only place where the connection can be opened or closed.
+  if (req.method === 'POST' && ['/api/connect', '/api/disconnect', '/api/unlink'].includes(url.pathname)) {
+    const parsed = await readBotJson(req, res)
+    if (!parsed) return
+    try {
+      const action = url.pathname.slice('/api/'.length) as 'connect' | 'disconnect' | 'unlink'
+      const status = await parsed.bot[action]()
+      sendJson(res, 200, { ok: true, bot: parsed.data.bot, status, bots: botPayload() })
+    } catch (err: any) {
+      sendJson(res, 500, { error: err.message })
+    }
+    return
+  }
+
   if (req.method === 'GET' && url.pathname === '/api/chats') {
     const bot = getRequestedBot(url.searchParams.get('bot'))
     if (!bot) {

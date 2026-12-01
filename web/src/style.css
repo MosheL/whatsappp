@@ -176,6 +176,23 @@ button {
   padding: 14px 16px;
 }
 
+/* WhatsApp link state + connect/disconnect controls (the terminal is optional) */
+.wa-connection { align-items: center; background: #f2f7f5; border-bottom: 1px solid #d8dee4; display: flex; gap: 8px; padding: 7px 12px }
+.wa-connection.pending { background: #fff8e6; border-bottom-color: #ead49b }
+.wa-connection.off { background: #fdf3f2; border-bottom-color: #f0d5d2 }
+.wa-connection-dot { background: #9aa6ae; border-radius: 50%; flex: none; height: 8px; width: 8px }
+.wa-connection.online .wa-connection-dot { background: #16a34a }
+.wa-connection.pending .wa-connection-dot { background: #d9930b }
+.wa-connection.off .wa-connection-dot { background: #c2413b }
+.wa-connection-copy { display: flex; flex: 1; flex-direction: column; gap: 1px; min-width: 0 }
+.wa-connection-copy strong { font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.wa-connection-copy span { color: #687781; font-size: 10.5px; line-height: 13px }
+.wa-connection-btn { background: #166a5b; border: 0; border-radius: 6px; color: #fff; cursor: pointer; flex: none; font: inherit; font-size: 11px; min-height: 26px; padding: 0 8px }
+.wa-connection-btn:hover { filter: brightness(1.08) }
+.wa-connection-btn.ghost { background: #e5eaee; color: #36454f }
+.wa-connection-btn.danger { background: #fff; border: 1px solid #e4b4b0; color: #b42318 }
+.wa-connection-btn:disabled { cursor: default; opacity: .55 }
+
 .qr-panel img {
   background: #ffffff;
   border: 1px solid #e0c878;

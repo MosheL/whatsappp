@@ -141,6 +141,71 @@ const textEmojiPattern = /(^|[\s([{])(:-\)|:\)|:-D|:D|:-P|:P|:-p|:p|:-\(|:\(|:-\
 const usedEmojis = ref(loadUsedEmojis())
 
 const currentBot = computed(() => bots.value.find(bot => bot.id === selectedBot.value))
+
+// -------- WhatsApp connection (link / unlink from the UI) --------
+const connectionBusy = ref(false)
+// Server `connection` states → label + tone for the status strip.
+const connectionStates = {
+  open: { text: 'מחובר ל-WhatsApp', tone: 'online' },
+  qr: { text: 'ממתין לסריקת הקוד', tone: 'pending' },
+  connecting: { text: 'מתחבר ל-WhatsApp…', tone: 'pending' },
+  close: { text: 'מנותק, מנסה שוב…', tone: 'pending' },
+  disconnected: { text: 'מנותק מ-WhatsApp', tone: 'off' }
+}
+const connectionInfo = computed(() => {
+  const bot = currentBot.value
+  if (!bot) return { text: '', tone: 'off' }
+  if (bot.connection === 'disconnected' && !bot.linked) return { text: 'לא מקושר לחשבון WhatsApp', tone: 'off' }
+  return connectionStates[bot.connection] || { text: bot.connection || 'לא ידוע', tone: 'off' }
+})
+const canConnect = computed(() => {
+  const bot = currentBot.value
+  return Boolean(bot) && !connectionBusy.value && !['open', 'qr', 'connecting'].includes(bot.connection)
+})
+const canDisconnect = computed(() => {
+  const bot = currentBot.value
+  return Boolean(bot) && !connectionBusy.value && ['open', 'qr', 'connecting', 'close'].includes(bot.connection)
+})
+const canUnlink = computed(() => Boolean(currentBot.value?.linked) && !connectionBusy.value)
+
+async function botConnectionAction(action) {
+  const bot = selectedBot.value
+  if (!bot || connectionBusy.value) return
+  connectionBusy.value = true
+  try {
+    const data = await api(`/api/${action}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bot })
+    })
+    if (Array.isArray(data.bots) && selectedBot.value === bot) await setBots(data.bots)
+    if (action === 'unlink') {
+      // The server dropped the stored history with the session.
+      chats.value = []
+      messages.value = []
+      selectedChat.value = ''
+      Toast.success('המכשיר נותק מחשבון WhatsApp')
+    } else if (action === 'disconnect') {
+      Toast.success('ההתחברות ל-WhatsApp נותקה')
+    } else {
+      Toast.success(currentBot.value?.linked ? 'מתחבר ל-WhatsApp…' : 'סרקו את הקוד בטלפון כדי לקשר את המכשיר')
+      await loadContacts(true)
+      await loadChats()
+    }
+  } catch (err) {
+    Toast.error(err.message)
+  } finally {
+    connectionBusy.value = false
+  }
+}
+
+function connectBot() { return botConnectionAction('connect') }
+function disconnectBot() { return botConnectionAction('disconnect') }
+
+async function unlinkBot() {
+  if (!window.confirm('לבטל את הקישור של המכשיר לחשבון WhatsApp? החיבור יפסיק וההיסטוריה השמורה בשרת תימחק.')) return
+  await botConnectionAction('unlink')
+}
 const chatsById = computed(() => new Map(chats.value.map(chat => [chat.jid, chat])))
 const contactsById = computed(() => {
   const index = new Map()
@@ -2037,6 +2102,20 @@ onUnmounted(() => {
         <span :class="['ws-pill', { online: wsState === 'מחובר' }]">{{ wsState }}</span>
         <button class="icon-button" type="button" title="יציאה" @click="logout">יציאה</button>
       </header>
+
+      <section v-if="currentBot" :class="['wa-connection', connectionInfo.tone]" aria-live="polite">
+        <span class="wa-connection-dot" aria-hidden="true"></span>
+        <div class="wa-connection-copy">
+          <strong>{{ connectionInfo.text }}</strong>
+          <span v-if="currentBot.connection === 'qr'">טלפון ← WhatsApp ← מכשירים מקושרים ← קישור מכשיר</span>
+          <span v-else-if="currentBot.connection === 'disconnected'">{{ currentBot.linked ? 'השרת עדיין מקושר, אפשר להתחבר שוב' : 'המכשיר לא מקושר לחשבון' }}</span>
+        </div>
+        <button v-if="canConnect" class="wa-connection-btn" type="button" :disabled="connectionBusy" @click="connectBot">
+          {{ currentBot.linked ? 'התחבר' : 'קשר מכשיר' }}
+        </button>
+        <button v-if="canDisconnect" class="wa-connection-btn ghost" type="button" :disabled="connectionBusy" @click="disconnectBot">התנתק</button>
+        <button v-if="canUnlink" class="wa-connection-btn danger" type="button" :disabled="connectionBusy" title="הסר את המכשיר מהחשבון" @click="unlinkBot">{{ connectionBusy ? 'מנתק…' : 'בטל קישור' }}</button>
+      </section>
 
       <section v-if="currentBot?.qr" class="qr-panel">
         <img :src="qrImages[currentBot.id]" alt="קוד התחברות" />

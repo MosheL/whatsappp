@@ -258,7 +258,14 @@ export type BotStatus = {
   id: string
   authKey: string
   label: string
+  /**
+   * Socket state: `connecting` | `qr` (scan to link) | `open` | `close`
+   * (closed by WhatsApp, auto-reconnect pending) | `disconnected` (closed
+   * from the UI, no reconnect until asked).
+   */
   connection: string
+  /** Whether the auth state holds a linked WhatsApp session (a QR scan is not needed). */
+  linked: boolean
   qr: string
   chatCount: number
   /** Unread chats (not archived) — i.e. chats with new messages */

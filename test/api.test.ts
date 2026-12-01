@@ -77,6 +77,77 @@ test('returns 404 for an unknown bot', async () => {
   assert.equal(typeof body.error, 'string')
 })
 
+test('connect / disconnect / unlink routes drive the bot from the UI session', async () => {
+  const cookie = await login()
+  const calls: string[] = []
+  const fakeBot: any = {
+    botId: 'bot1',
+    authKey: 'auth',
+    status: () => ({
+      id: 'fake-account', authKey: 'auth', label: 'fake', connection: 'disconnected', linked: true, qr: '',
+      chatCount: 0, unreadSessionCount: 0, unreadMessageCount: 0, unreadMutedSessionCount: 0
+    }),
+    connect: async () => { calls.push('connect'); return fakeBot.status() },
+    disconnect: async () => { calls.push('disconnect'); return fakeBot.status() },
+    unlink: async () => { calls.push('unlink'); return fakeBot.status() }
+  }
+  bots.set('bot1', fakeBot)
+  try {
+    for (const action of ['connect', 'disconnect', 'unlink']) {
+      const { response, body } = await json(`/api/${action}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookie },
+        body: JSON.stringify({ bot: 'bot1' })
+      })
+      assert.equal(response.status, 200, `${action} route answers`)
+      assert.equal(body.ok, true)
+      assert.equal(body.bot, 'bot1')
+      assert.equal(body.status.connection, 'disconnected')
+      assert.equal(body.bots.length, 1, 'the UI gets the refreshed bot list')
+    }
+    assert.deepEqual(calls, ['connect', 'disconnect', 'unlink'])
+
+    // The controls are part of the authenticated API.
+    const anonymous = await json('/api/connect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bot: 'bot1' })
+    })
+    assert.equal(anonymous.response.status, 401)
+
+    const unknown = await json('/api/disconnect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ bot: 'missing' })
+    })
+    assert.equal(unknown.response.status, 404)
+  } finally {
+    bots.delete('bot1')
+  }
+})
+
+test('a failing connect surfaces the bot error', async () => {
+  const cookie = await login()
+  const fakeBot: any = {
+    botId: 'bot1',
+    authKey: 'auth',
+    status: () => ({ id: '', authKey: 'auth', label: 'fake', connection: 'disconnected', linked: false, qr: '' }),
+    connect: async () => { throw new Error('Redis is down') }
+  }
+  bots.set('bot1', fakeBot)
+  try {
+    const { response, body } = await json('/api/connect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ bot: 'bot1' })
+    })
+    assert.equal(response.status, 500)
+    assert.equal(body.error, 'Redis is down')
+  } finally {
+    bots.delete('bot1')
+  }
+})
+
 test('transcribe route requires an authenticated session', async () => {
   const { response, body } = await json('/api/transcribe', {
     method: 'POST',

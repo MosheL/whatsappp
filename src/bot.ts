@@ -1,4 +1,5 @@
 import {
+  DEFAULT_CONNECTION_CONFIG,
   DisconnectReason,
   downloadMediaMessage,
   fetchLatestWaWebVersion,
@@ -89,17 +90,28 @@ const LINK_PREVIEW_TIMEOUT_MS = Number(process.env.UI_LINK_PREVIEW_TIMEOUT_MS ||
 const LINK_PREVIEW_CACHE_MS = Number(process.env.UI_LINK_PREVIEW_CACHE_MS || 2 * 60 * 1000)
 
 // WhatsApp rejects clients whose WA Web revision is too old with a stream failure
-// `<failure reason="405">` ("Connection Failure"), so the revision must be kept fresh.
+// `<failure reason="405">` ("Connection Failure"). Announce the revision our bundled
+// WAProto was built for by default: the wire format is gated by version, so claiming a
+// build newer than our protobufs can make messages arrive as containers we can't decode
+// (silently dropped, no error). Treat the live web.whatsapp.com revision as a repair step
+// for 405 only, not as the default.
 type WAVersion = [number, number, number]
 const WA_WEB_VERSION_OVERRIDE = (process.env.WA_WEB_VERSION || '').trim()
-const WA_WEB_VERSION_CACHE_MS = Number(process.env.WA_WEB_VERSION_CACHE_MS || 60 * 60 * 1000)
 const WA_WEB_VERSION_TIMEOUT_MS = Number(process.env.WA_WEB_VERSION_TIMEOUT_MS || 10000)
-/** Last revision known to be accepted, used when both the live lookup and Baileys' fetch fail. */
-const WA_WEB_VERSION_FALLBACK: WAVersion = [2, 3000, 1056658690]
+/** Pinned at build time by the installed @whiskeysockets/baileys release (see Defaults/index.js). */
+const WA_BUILTIN_VERSION: WAVersion = (DEFAULT_CONNECTION_CONFIG.version as WAVersion) || [2, 3000, 1056658690]
 const RECONNECT_BASE_DELAY_MS = Number(process.env.WA_RECONNECT_BASE_DELAY_MS || 5000)
-const RECONNECT_MAX_DELAY_MS = Number(process.env.WA_RECONNECT_MAX_DELAY_MS || 5 * 60 * 1000)
+const RECONNECT_MAX_DELAY_MS = Number(process.env.WA_RECONNECT_MAX_DELAY_MS || 60 * 1000)
+/** Ceiling for repeated 403/405 refusals: reconnecting faster only earns a rate-limit ban. */
+const RECONNECT_REFUSED_MAX_DELAY_MS = Number(process.env.WA_RECONNECT_REFUSED_MAX_DELAY_MS || 5 * 60 * 1000)
+const RECONNECT_ESCALATED_DELAY_MS = Number(process.env.WA_RECONNECT_ESCALATED_DELAY_MS || 2000)
+/** Default on startup: open a socket even before the UI is opened (legacy behaviour). */
+const AUTO_CONNECT = process.env.WA_AUTO_CONNECT !== 'false'
+/** Cap on the "unlink this device" request, so a stalled socket cannot hang the HTTP call. */
+const LOGOUT_TIMEOUT_MS = Number(process.env.WA_LOGOUT_TIMEOUT_MS || 5000)
 
-let cachedWaVersion: { version: WAVersion, source: string, at: number } | undefined
+/** Set once WhatsApp refuses our revision with 405, so later sockets stay on the newer one. */
+let escalatedWaVersion: WAVersion | undefined
 
 function parseWaVersion(raw: string): WAVersion | undefined {
   const parts = raw.split(/[.\s]+/).filter(Boolean).map(Number)
@@ -109,31 +121,43 @@ function parseWaVersion(raw: string): WAVersion | undefined {
   return undefined
 }
 
-async function resolveWaVersion(): Promise<WAVersion> {
+function resolveWaVersion(): WAVersion {
   if (WA_WEB_VERSION_OVERRIDE) {
     const overridden = parseWaVersion(WA_WEB_VERSION_OVERRIDE)
-    if (overridden) {
-      cachedWaVersion = { version: overridden, source: 'WA_WEB_VERSION', at: Date.now() }
-      return overridden
-    }
+    if (overridden) return overridden
     console.error(`ignoring invalid WA_WEB_VERSION "${WA_WEB_VERSION_OVERRIDE}" (expected e.g. 2.3000.1056658690)`)
   }
+  return escalatedWaVersion || WA_BUILTIN_VERSION
+}
 
-  if (cachedWaVersion && Date.now() - cachedWaVersion.at < WA_WEB_VERSION_CACHE_MS) return cachedWaVersion.version
-
-  // Live revision from web.whatsapp.com/sw.js — the one WhatsApp enforces. Unlike
-  // fetchLatestBaileysVersion() this does not depend on Baileys' repo being up to date.
+/**
+ * 405 means WhatsApp no longer accepts the revision we announce. Only then adopt the
+ * live WA Web build, and log every step — a silent version change is how message loss
+ * becomes invisible.
+ */
+async function escalateWaVersion(rejected: WAVersion): Promise<WAVersion | undefined> {
+  // A valid WA_WEB_VERSION pin wins: resolveWaVersion() would keep returning it, so
+  // escalating here is pointless — worse, it would trigger the fast retry and hammer
+  // WhatsApp with the same rejected revision every 2s. Back off and let the operator act.
+  if (WA_WEB_VERSION_OVERRIDE && parseWaVersion(WA_WEB_VERSION_OVERRIDE)) {
+    console.error(`${waVersionLabel(rejected)} was rejected as outdated, but WA_WEB_VERSION is pinned to it — keeping the pin and backing off`)
+    return undefined
+  }
   const live = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(WA_WEB_VERSION_TIMEOUT_MS) })
     .catch(error => ({ version: undefined, isLatest: false, error }))
-  const version: WAVersion = live.isLatest && live.version ? live.version : WA_WEB_VERSION_FALLBACK
-  const source = live.isLatest ? 'web.whatsapp.com/sw.js' : 'built-in fallback'
-  if (!live.isLatest) {
-    console.error('could not read live WA Web revision, using built-in fallback', live.error?.message || live.error || 'unknown error')
+  const next = live.isLatest && live.version ? live.version as WAVersion : undefined
+  if (!next || next.join('.') === rejected.join('.')) {
+    const why = live.error?.message || `live revision is the same (${next?.join('.') || 'unknown'})`
+    console.error(`${waVersionLabel(rejected)} was rejected as outdated and could not be raised: ${why}`)
+    return undefined
   }
+  escalatedWaVersion = next
+  console.warn(`WA Web version raised ${waVersionLabel(rejected)} -> ${waVersionLabel(next)} after the server rejected it as outdated`)
+  return next
+}
 
-  cachedWaVersion = { version, source, at: Date.now() }
-  console.log(`WA Web version is now ${version.join('.')} (source ${source})`)
-  return version
+function waVersionLabel(version: WAVersion): string {
+  return `2.${version[1]}.${version[2]}`
 }
 
 export function linkPreviewUrlFromText(text: string): { matchedText: string, fetchUrl: string } | undefined {
@@ -212,12 +236,13 @@ export async function transcribeBuffer(buffer: Buffer, opts: { url?: string; mod
   }
 }
 
-async function deleteRedisPattern(redis: any, pattern: string): Promise<void> {
+async function deleteRedisPattern(redis: any, pattern: string, keep?: string): Promise<void> {
   let cursor = '0'
   do {
     const [nextCursor, keys] = await redis.scan(cursor, 'MATCH', pattern, 'COUNT', 100)
     cursor = String(nextCursor)
-    if (keys.length) await redis.unlink(...keys)
+    const doomed = keep ? keys.filter((key: string) => key !== keep) : keys
+    if (doomed.length) await redis.unlink(...doomed)
   } while (cursor !== '0')
 }
 
@@ -231,6 +256,8 @@ export class Bot {
   readonly label: string
   connection = 'connecting'
   qr = ''
+  /** Whether the UI wants a live socket. Persisted, so a UI disconnect survives restarts. */
+  enabled = true
   chats: Map<string, UiChat>
   messages: Map<string, UiMessage[]>
   contacts: Map<string, Partial<Contact>>
@@ -256,9 +283,11 @@ export class Bot {
   mediaCacheKey: (jid: string, id: string) => string
   groupMetadataCacheKey: (jid: string) => string
   chatSettingsSyncKey: string
+  connectionEnabledKey: string
   currentWait: NodeJS.Timeout | undefined
   disconnectTime = 0
   reconnectAttempts = 0
+  sockStarting = false
   statusTimer: NodeJS.Timeout | undefined
   transcriptionCache: Map<string, string>
   linkPreviewCache: Map<string, { expiresAt: number, promise: Promise<WAUrlInfo | undefined> }>
@@ -303,6 +332,7 @@ export class Bot {
     this.mediaCacheKey = (jid: string, id: string) => `ui:${authKey}:media:${Buffer.from(`${jid}:${id}`).toString('base64url')}`
     this.groupMetadataCacheKey = (jid: string) => `ui:${authKey}:group-metadata-fetched:${jid}`
     this.chatSettingsSyncKey = `ui:${authKey}:chat-settings-sync-at:archive-v1`
+    this.connectionEnabledKey = `ui:${authKey}:connection-enabled`
 
     this.chatStoreSocket = { current: null }
 
@@ -411,6 +441,7 @@ export class Bot {
       authKey: this.authKey,
       label: this.label,
       connection: this.connection,
+      linked: Boolean(this.state?.creds?.registered),
       qr: this.qr,
       chatCount: chats.length,
       unreadSessionCount: unreadChats.length,
@@ -680,7 +711,10 @@ export class Bot {
   async purgeAccountData() {
     await Promise.all([
       deleteHSetKeys({ redis: this.redis, sessionId: this.authKey, logger: console.log }),
-      deleteRedisPattern(this.redis, `ui:${this.authKey}:*`)
+      // Keep the UI's connect/disconnect preference: it belongs to the operator,
+      // not to the account, and must survive a logout/link cycle (and the purge
+      // running from the socket-close handler in parallel with unlink()).
+      deleteRedisPattern(this.redis, `ui:${this.authKey}:*`, this.connectionEnabledKey)
     ])
     this.chats.clear()
     this.messages.clear()
@@ -1941,7 +1975,21 @@ export class Bot {
     // at all — the code lives in the native-flow buttons), masked messages
     // (WhatsApp hides verification codes from linked devices entirely) or album
     // placeholders (the media arrives as separate messages right after).
-    if (!displayText && type === 'unknown' && !contact && !masked) return
+    //
+    // A message whose content we don't recognise used to vanish here without a
+    // trace, which is indistinguishable from "WhatsApp lost it". Keep it as an
+    // unsupported placeholder and name the content keys we failed to parse, so a
+    // proto/version mismatch shows up as a log line and a visible stub instead.
+    if (!displayText && type === 'unknown' && !contact && !masked) {
+      const unknownKeys = Object.keys(getMessageContent(msg.message) || {})
+      if (!unknownKeys.length || unknownKeys.every(key => isTransportMessage(key))) return
+      console.warn(`${this.label}: unsupported message content — keeping a placeholder`, {
+        jid,
+        id: msg.key.id,
+        keys: unknownKeys.join(',')
+      })
+      displayText = 'הודעה לא נתמכת'
+    }
     if (!displayText && !media && !contact && !interactiveData && !otp && !masked && !album && isTransportMessage(type)) return
 
     // Verified business name (e.g. cellular operators sending verification
@@ -2323,8 +2371,126 @@ export class Bot {
 
   // -------- Socket lifecycle --------
 
+  /**
+   * UI: open a WhatsApp socket. When the stored session is linked this simply
+   * reconnects; otherwise Baileys emits a QR (`status().qr`) to scan.
+   */
+  async connect() {
+    this.enabled = true
+    this.reconnectAttempts = 0
+    this.cancelReconnect()
+    await this.persistEnabled()
+    if (['open', 'qr', 'connecting'].includes(this.connection) && this.sock) return this.status()
+    this.connection = 'connecting'
+    this.qr = ''
+    this.emitStatus()
+    await this.startSock()
+    return this.status()
+  }
+
+  /**
+   * UI: close the socket and stop reconnecting. The linked session is kept, so
+   * {@link connect} resumes listening without another QR scan.
+   */
+  async disconnect() {
+    this.enabled = false
+    this.reconnectAttempts = 0
+    this.cancelReconnect()
+    this.qr = ''
+    this.disconnectTime = Date.now()
+    const sock = this.sock
+    this.sock = undefined
+    this.connection = 'disconnected'
+    this.emitStatus()
+    await this.persistEnabled()
+    if (!sock) return this.status()
+    try { await sock.end(undefined) } catch (error: any) {
+      console.error(`${this.label}: failed closing socket`, error?.message || error)
+    }
+    return this.status()
+  }
+
+  /**
+   * UI: unlink this device from the WhatsApp account (same as "Log out" on the
+   * phone) and drop its stored session, so the next connect needs a QR scan.
+   */
+  async unlink() {
+    this.enabled = false
+    this.reconnectAttempts = 0
+    this.cancelReconnect()
+    const sock = this.sock
+    this.sock = undefined
+    this.qr = ''
+    this.connection = 'disconnected'
+    this.emitStatus()
+    if (sock) {
+      // `logout()` removes the companion device on WhatsApp's side; it waits for
+      // the socket to open, so never let a stalled connection block the request.
+      const logout = Promise.resolve()
+        .then(() => sock.logout('logged out from the web UI'))
+        .catch((error: any) => console.error(`${this.label}: logout request failed`, error?.message || error))
+      await Promise.race([logout, new Promise(resolve => setTimeout(resolve, LOGOUT_TIMEOUT_MS).unref())])
+      try { await sock.end(undefined) } catch {}
+    }
+    await this.purgeAccountData()
+    // Persist after the purge: it wipes every `ui:<authKey>:*` key.
+    await this.persistEnabled()
+    this.connection = 'disconnected'
+    this.emitStatus()
+    return this.status()
+  }
+
+  /** Reconnect only when the UI (or startup default) still wants a live socket. */
+  private cancelReconnect() {
+    if (!this.currentWait) return
+    clearTimeout(this.currentWait)
+    this.currentWait = undefined
+  }
+
+  /** Remember the UI choice across restarts; Redis is best-effort here. */
+  async persistEnabled() {
+    try {
+      await this.redis.set(this.connectionEnabledKey, this.enabled ? '1' : '0')
+    } catch (error: any) {
+      console.error(`${this.label}: failed saving connection state`, error?.message || error)
+    }
+  }
+
+  async restoreEnabled() {
+    try {
+      const stored = await this.redis.get(this.connectionEnabledKey)
+      if (stored === '1') return true
+      if (stored === '0') return false
+    } catch (error: any) {
+      console.error(`${this.label}: failed restoring connection state`, error?.message || error)
+    }
+    return AUTO_CONNECT
+  }
+
+  /** Single-flight: two sockets sharing one auth state race the Signal session store. */
   async startSock() {
-    const version = await resolveWaVersion()
+    if (!this.enabled) {
+      console.log(`${this.label}: not connecting, WhatsApp is disconnected in the UI`)
+      return
+    }
+    if (this.sockStarting) {
+      console.log(`${this.label}: connect already in progress, skipping`)
+      return
+    }
+    this.sockStarting = true
+    try {
+      await this.openSock()
+    } catch (error: any) {
+      console.error(`${this.label}: failed opening socket`, error?.message || error)
+      if (this.enabled) setTimeout(() => this.startSock(), RECONNECT_BASE_DELAY_MS)
+    } finally {
+      this.sockStarting = false
+    }
+  }
+
+  private async openSock() {
+    if (!this.enabled) return
+    const version = resolveWaVersion()
     const sock = makeWASocket({
       version,
       auth: this.state,
@@ -2340,6 +2506,8 @@ export class Bot {
 
     sock.ev.on('connection.update', async ({ qr, connection, lastDisconnect }) => {
       if (qr) {
+        // Ignore the stale socket the UI already dropped (disconnect/unlink).
+        if (sock !== this.sock || !this.enabled) return
         this.connection = 'qr'
         this.qr = qr
         this.emitStatus()
@@ -2348,6 +2516,7 @@ export class Bot {
       }
 
       if (connection === 'open') {
+        if (sock !== this.sock) return
         this.id = sock.user?.id || this.id
         this.connection = 'open'
         this.qr = ''
@@ -2376,12 +2545,23 @@ export class Bot {
       }
 
       if (connection === 'close') {
-        this.connection = 'close'
+        const err: any = lastDisconnect?.error
+        // A superseded socket must never schedule another reconnect — or touch state:
+        // two sockets on the same auth state race on the Signal session store, fail to
+        // decrypt, and the server drops whatever we NACK. Its close must not clobber
+        // the status of the socket that replaced it, either.
+        if (this.sock && this.sock !== sock) {
+          console.log(`${this.label}: ignoring close from a superseded socket (status ${err?.output?.statusCode || 'unknown'})`)
+          return
+        }
+        // A socket the UI dropped on purpose must not flash "reconnecting" first.
+        if (this.enabled) {
+          this.connection = 'close'
+          this.emitStatus()
+        }
         this.disconnectTime = Date.now()
-        this.emitStatus()
         console.log(`${this.label}: connection closed`, lastDisconnect?.error)
 
-        const err: any = lastDisconnect?.error
         const status = err?.output?.statusCode || err?.status || err?.code || 'unknown'
         const shouldLogout =
           status === DisconnectReason.loggedOut ||
@@ -2397,25 +2577,44 @@ export class Bot {
           }
         }
 
-        if (Number(status) === 405) {
-          // Server says our WA Web revision is expired: drop the cached one so the
-          // next attempt re-reads it (WA_WEB_VERSION can force a known-good value).
-          cachedWaVersion = undefined
-          console.warn(`${this.label}: 405 Connection Failure — WhatsApp rejected WA Web version ${version.join('.')} as outdated. Retrying with a freshly resolved revision; if it keeps failing set WA_WEB_VERSION to the client_revision from https://web.whatsapp.com/sw.js or upgrade @whiskeysockets/baileys.`)
+        // Closed from the UI on purpose: keep the session, but stop reconnecting.
+        if (!this.enabled) {
+          this.qr = ''
+          this.connection = 'disconnected'
+          this.emitStatus()
+          return
         }
 
         this.reconnectAttempts += 1
-        const delay = shouldLogout
-          ? RECONNECT_BASE_DELAY_MS
-          : Math.min(RECONNECT_MAX_DELAY_MS, RECONNECT_BASE_DELAY_MS * 2 ** (this.reconnectAttempts - 1)) + Math.floor(Math.random() * 1000)
+        // 405/403: the server is refusing this client, not dropping it. Only back off hard
+        // while the refusal is unexplained — once we have a newer revision to announce,
+        // reconnect promptly, because every second offline is a second of messages the
+        // phone acks and we never receive.
+        let delay: number
+        if (shouldLogout) {
+          delay = RECONNECT_BASE_DELAY_MS
+        } else if (Number(status) === 405 || Number(status) === 403) {
+          const escalated = Number(status) === 405 ? await escalateWaVersion(version) : undefined
+          delay = escalated
+            ? RECONNECT_ESCALATED_DELAY_MS
+            : Math.min(RECONNECT_REFUSED_MAX_DELAY_MS, RECONNECT_BASE_DELAY_MS * 2 ** (this.reconnectAttempts - 1))
+        } else {
+          delay = Math.min(RECONNECT_MAX_DELAY_MS, RECONNECT_BASE_DELAY_MS * 2 ** (this.reconnectAttempts - 1))
+        }
+        delay += Math.floor(Math.random() * 1000)
         console.log(`${this.label}: reconnecting in ${delay}ms (attempt ${this.reconnectAttempts}, status ${status})`)
 
         if (this.currentWait) clearTimeout(this.currentWait)
-        this.currentWait = setTimeout(() => this.startSock(), delay)
+        this.currentWait = setTimeout(() => {
+          this.currentWait = undefined
+          this.startSock()
+        }, delay)
       }
     })
 
     sock.ev.on('creds.update', this.saveCreds)
+
+    console.log(`${this.label}: WA Web version ${waVersionLabel(version)}${WA_WEB_VERSION_OVERRIDE ? ' (WA_WEB_VERSION)' : escalatedWaVersion ? ' (escalated after 405)' : ' (bundled)'}`)
 
     sock.ev.on('messaging-history.set', ({ chats, contacts, messages, lidPnMappings, syncType, peerDataRequestSessionId }) => {
       for (const mapping of lidPnMappings || []) {
@@ -2818,6 +3017,12 @@ export class Bot {
           chat.unread = 0
         }
       }
+    }
+    this.enabled = await this.restoreEnabled()
+    if (!this.enabled) {
+      this.connection = 'disconnected'
+      console.log(`${this.label}: WhatsApp is disconnected in the UI, waiting for the connect request`)
+      return
     }
     await this.startSock()
   }
