@@ -168,6 +168,28 @@ const canDisconnect = computed(() => {
 })
 const canUnlink = computed(() => Boolean(currentBot.value?.linked) && !connectionBusy.value)
 
+// Same state, per bot, for the bot line itself (tabs / selector) - that line is
+// where the connection is shown; there is no separate status row.
+function botState(bot) {
+  if (!bot) return { tone: 'off', text: '', title: '' }
+  const state = connectionStates[bot.connection]
+    || { text: bot.connection || 'לא ידוע', tone: 'off' }
+  return {
+    tone: state.tone,
+    text: state.text,
+    title: `${bot.label}: ${state.text}`
+  }
+}
+function botStateClass(bot) {
+  return bot ? `state-${botState(bot).tone}` : ''
+}
+// The <select> cannot render a dot, so the option text carries the state instead.
+function botOptionLabel(bot) {
+  const tone = botState(bot).tone
+  const suffix = tone === 'online' ? '' : tone === 'pending' ? ' · ממתין' : ' · מנותק'
+  return `${bot.label} (${bot.unreadSessionCount || 0})${suffix}`
+}
+
 async function botConnectionAction(action) {
   const bot = selectedBot.value
   if (!bot || connectionBusy.value) return
@@ -2085,10 +2107,12 @@ onUnmounted(() => {
             :key="bot.id"
             type="button"
             role="tab"
-            :class="{ active: selectedBot === bot.id }"
+            :class="[botStateClass(bot), { active: selectedBot === bot.id }]"
             :aria-selected="selectedBot === bot.id"
+            :title="botState(bot).title"
             @click="selectedBot = bot.id"
           >
+            <i class="bot-state-dot" aria-hidden="true"></i>
             <span>{{ bot.label }}</span>
             <b
               v-if="bot.unreadSessionCount"
@@ -2096,26 +2120,12 @@ onUnmounted(() => {
             >({{ bot.unreadSessionCount }})</b>
           </button>
         </div>
-        <select v-else v-model="selectedBot" class="client-select" aria-label="לקוח">
-          <option v-for="bot in bots" :key="bot.id" :value="bot.id">{{ bot.label }} ({{ bot.unreadSessionCount || 0 }})</option>
+        <select v-else v-model="selectedBot" :class="['client-select', botStateClass(currentBot)]" :title="botState(currentBot).title" aria-label="לקוח">
+          <option v-for="bot in bots" :key="bot.id" :value="bot.id">{{ botOptionLabel(bot) }}</option>
         </select>
         <span :class="['ws-pill', { online: wsState === 'מחובר' }]">{{ wsState }}</span>
         <button class="icon-button" type="button" title="יציאה" @click="logout">יציאה</button>
       </header>
-
-      <section v-if="currentBot" :class="['wa-connection', connectionInfo.tone]" aria-live="polite">
-        <span class="wa-connection-dot" aria-hidden="true"></span>
-        <div class="wa-connection-copy">
-          <strong>{{ connectionInfo.text }}</strong>
-          <span v-if="currentBot.connection === 'qr'">טלפון ← WhatsApp ← מכשירים מקושרים ← קישור מכשיר</span>
-          <span v-else-if="currentBot.connection === 'disconnected'">{{ currentBot.linked ? 'השרת עדיין מקושר, אפשר להתחבר שוב' : 'המכשיר לא מקושר לחשבון' }}</span>
-        </div>
-        <button v-if="canConnect" class="wa-connection-btn" type="button" :disabled="connectionBusy" @click="connectBot">
-          {{ currentBot.linked ? 'התחבר' : 'קשר מכשיר' }}
-        </button>
-        <button v-if="canDisconnect" class="wa-connection-btn ghost" type="button" :disabled="connectionBusy" @click="disconnectBot">התנתק</button>
-        <button v-if="canUnlink" class="wa-connection-btn danger" type="button" :disabled="connectionBusy" title="הסר את המכשיר מהחשבון" @click="unlinkBot">{{ connectionBusy ? 'מנתק…' : 'בטל קישור' }}</button>
-      </section>
 
       <section v-if="currentBot?.qr" class="qr-panel">
         <img :src="qrImages[currentBot.id]" alt="קוד התחברות" />
@@ -2163,6 +2173,18 @@ onUnmounted(() => {
             <span class="switch" aria-hidden="true"></span>
             <span>נקרא בפתיחה</span>
           </label>
+          <div v-if="currentBot" class="menu-wa">
+            <div class="menu-wa-state" :class="`state-${connectionInfo.tone}`">
+              <i class="bot-state-dot" aria-hidden="true"></i>
+              <span>{{ connectionInfo.text }}</span>
+            </div>
+            <span v-if="currentBot.connection === 'qr'" class="menu-wa-hint">טלפון ← WhatsApp ← מכשירים מקושרים ← קישור מכשיר</span>
+            <div class="menu-wa-actions">
+              <button v-if="canConnect" type="button" :disabled="connectionBusy" @click="connectBot">{{ connectionBusy ? 'מתחבר…' : 'התחבר' }}</button>
+              <button v-if="canDisconnect" type="button" :disabled="connectionBusy" @click="disconnectBot">{{ connectionBusy ? 'מתנתק…' : 'התנתק' }}</button>
+              <button v-if="canUnlink" type="button" class="danger" :disabled="connectionBusy" title="הסר את המכשיר מהחשבון" @click="unlinkBot">{{ connectionBusy ? 'מנתק…' : 'בטל קישור' }}</button>
+            </div>
+          </div>
         </div>
       </div>
 
