@@ -17,8 +17,19 @@ export function shouldIgnoreChatJid(jid?: string | null): boolean {
   return !jid || jid === 'status@broadcast' || jid.endsWith('@newsletter')
 }
 
+/**
+ * JIDs the UI must never see.
+ *
+ * LIDs are *not* in this list. WhatsApp increasingly addresses 1:1 chats by LID
+ * ("privacy" addressing) and drops `remoteJidAlt`/`senderAlt` when the phone
+ * number may not be disclosed; those chats are real conversations. Filtering
+ * them out here discarded the message after it had decrypted fine — a silent
+ * loss, in private chats as much as in groups. They are kept (shown by their LID
+ * digits) and merged into the phone-number chat as soon as a mapping is learned,
+ * see `mergeChatJid()` / `mergeMessageStore()`.
+ */
 export function shouldIgnoreUiJid(jid?: string | null): boolean {
-  return shouldIgnoreChatJid(jid) || isLidJid(jid)
+  return shouldIgnoreChatJid(jid)
 }
 
 export function normalizePhoneJid(value?: string | null): string {
@@ -75,6 +86,15 @@ export function whatsappName(contact?: Partial<Contact>): string {
  * Rendering it hides the number we *do* have (the JID/participant phone), so
  * treat it as "no name" and fall through to the real number.
  */
+/**
+ * The digits of a LID JID (`167993417978058@lid`), shown while the LID has no
+ * known phone-number counterpart. Empty for anything that is not a LID.
+ */
+export function lidNumber(jid?: string | null): string {
+  if (!isLidJid(jid)) return ''
+  return String(jid).replace(/@lid$/, '').split(':')[0]
+}
+
 export function isMaskedPhoneName(value?: string | null): boolean {
   const text = String(value || '').trim()
   if (text.length < 3) return false
@@ -325,7 +345,7 @@ export class ContactCache {
     const existingName = chat.name && !looksLikeJid(chat.name) && !isMaskedPhoneName(chat.name) ? chat.name : ''
     const cleanFallback = fallbackName && !looksLikeJid(fallbackName) && !isMaskedPhoneName(fallbackName) ? fallbackName : ''
     chat.phoneNumber = phoneNumber
-    chat.displayJid = phoneNumber ? displayPhone(phoneNumber) : chat.jid
+    chat.displayJid = phoneNumber ? displayPhone(phoneNumber) : (isLidJid(chat.jid) ? lidNumber(chat.jid) : chat.jid)
     if (chat.isGroup) {
       chat.name = existingName || chat.displayJid
     } else {
@@ -660,7 +680,7 @@ export class ContactCache {
     chats.set(jid, chat)
     persistChat(chat)
     trimChatCache()
-    if (!chat.isGroup && sock) {
+    if (!chat.isGroup && sock && jid.endsWith('@s.whatsapp.net')) {
       console.log(`${this.deps.label}: subscribing to presence for`, jid)
       sock.presenceSubscribe(jid).catch(err => console.error(`${this.deps.label}: subscribe error`, err.message))
     }

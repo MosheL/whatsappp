@@ -442,3 +442,17 @@ test('captures the moment of a 1:1 status update as statusTimestamp', () => {
   assert.equal(store.normalizeMessagePatch({ status: 4 } as any).statusTimestamp, undefined)
   assert.equal('messageTimestamp' in store.normalizeMessagePatch({ edited: true } as any), false)
 })
+
+test('a chat addressed only by LID is stored (privacy addressing) instead of dropped', () => {
+  const lid = '167993417978058@lid'
+  const chats = new Map<string, any>()
+  const emitted: any[] = []
+  const store = makeStore(chats, emitted)
+
+  store.upsertChatFromBaileys({ id: lid, timestamp: 1700000000 } as any)
+
+  const chat = chats.get(lid)
+  assert.ok(chat, 'the LID chat is stored, not filtered out')
+  assert.equal(chat.displayJid, '167993417978058', 'no "@lid" leaks into the UI')
+  assert.equal(emitted.length, 1)
+})

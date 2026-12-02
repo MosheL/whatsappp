@@ -70,6 +70,36 @@ WhatsApp uses **LID** (Login ID) identifiers (`13104096235587@lid`) alongside ph
 - `isMaskedPhoneName()` — rejects **masked numbers** (`+972∙∙∙∙∙∙∙29`, also `•`/`●`/`…` variants). WhatsApp sends these as `verifiedName`/`notify`/pushName for some business and hidden-number accounts: the number is a phone number with its middle hidden, not a name. It is therefore skipped by `contactName()`/`whatsappName()`, `senderDisplayName()`, `enrichChat()` and `chat-store` naming, so the real number we already know (the participant/chat JID) is shown instead of a redacted one
 - `processPresenceData()` — typing indicators in groups (shows contact name, not number)
 
+### Undecryptable messages
+Baileys does not throw when an incoming message cannot be decrypted (missing
+Signal session, or a group sender key that was never received — `No session
+found to decrypt message`, `skmsg`/`pkmsg`). It hands the envelope on with
+`messageStubType: CIPHERTEXT`, `message: undefined` and the reason in
+`messageStubParameters`, having asked the sender to re-encrypt.
+
+`recordBaileysMessage()` keeps those as a placeholder (`text` says so, and
+`undecrypted` holds the reason) under the **real message id**, instead of dropping
+them. When the retry arrives with the same id it is merged over the placeholder
+and pushed to open clients as a `message-update`, so the gap heals itself. A
+placeholder that never heals is visible evidence that WhatsApp refused to
+re-send the ciphertext — not a silently swallowed message.
+
+`recordUiMessage()` never ties the WebSocket event to chat enrichment: if
+`ensureChatMeta()` fails or refuses the JID, the message is still emitted (with a
+minimal chat stub) and still counted. Deleting `sender-key*` records on a group
+decryption failure is deliberately **not** done — the sender keys are the only
+material that can decrypt that group, and wiping them (for every author) turns one
+transient failure into a permanent one.
+
+### LID-addressed chats
+`shouldIgnoreUiJid()` filters only `status@broadcast` and `@newsletter`.
+`@lid` JIDs are real conversations: WhatsApp addresses a growing share of 1:1
+chats by LID, and omits `remoteJidAlt`/`senderAlt` when the phone number may not
+be disclosed. Such a chat is kept, displayed by its LID digits
+(`lidNumber()`/`displayJid`), and folded into the phone-number chat by
+`mergeChatJid()` → `MessageStore.mergeMessageStore()` as soon as a mapping is
+learned (history sync, contact sync, or an envelope carrying both JIDs).
+
 ### Messages
 - Raw Baileys `WAMessage` → `UiMessage` via `recordBaileysMessage()`
 - Stored in Redis as JSON payloads, indexed by timestamp in sorted sets
@@ -216,16 +246,22 @@ docker compose up    # Server + Redis + UI
 ```
 
 ### Link / unlink from the UI
-Linking happens only in the web UI — nothing is printed to the terminal. The
-sidebar status strip shows the current WhatsApp state of the selected account
-and offers:
+Linking happens only in the web UI — nothing is printed to the terminal.
 
-| State | Control | Effect |
-|-------|---------|--------|
+The **bot line** (the client tabs, or the client selector when there are three or
+more) carries the state: a green dot while connected, amber while waiting for a
+QR scan or reconnecting, and the label turns red when the account is logged out.
+There is no separate status row.
+
+The rarely used account actions live in the small menu (the ⌄ next to the chat
+title), under the client names:
+
+| State | Action | Effect |
+|-------|--------|--------|
 | `open` | **התנתק** | Closes the socket and stops reconnecting; the linked session is kept, so **התחבר** resumes without a QR scan |
-| `qr` | (QR is rendered in the sidebar) | Scan it with *WhatsApp → מכשירים מקושרים → קישור מכשיר*; **התנתק** aborts the wait |
+| `qr` | (QR is rendered under the topbar) | Scan it with *WhatsApp → מכשירים מקושרים → קישור מכשיר*; **התנתק** aborts the wait |
 | `close` | **התנתק** | Cancels the reconnect backoff instead of waiting for the next attempt |
-| `disconnected` | **התחבר** / **קשר מכשיר** | Reopens the socket; an unlinked account gets a fresh QR |
+| `disconnected` | **התחבר** | Reopens the socket; an unlinked account gets a fresh QR |
 | any | **בטל קישור** (when linked) | Logs the device out on WhatsApp's side (`remove companion device`) and wipes its stored session + caches |
 
 These map to `POST /api/connect`, `POST /api/disconnect` and `POST /api/unlink`

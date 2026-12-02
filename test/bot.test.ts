@@ -1762,3 +1762,131 @@ test('status reports whether the account is linked', () => {
   bot.state = { creds: { registered: false } }
   assert.equal(bot.status().linked, false)
 })
+
+// -------- Messages that WhatsApp could not (yet) decrypt ----------
+// Baileys does not throw on a decryption failure: it passes the envelope on with
+// messageStubType = CIPHERTEXT and message = undefined, having asked the sender to
+// retry. The retry arrives with the same key id. Dropping the stub - as we did -
+// is the silent loss reported as "messages disappear", in 1:1 chats and groups.
+
+function ingestBot(recorded: any[]) {
+  return {
+    label: 'test',
+    contactCache: {
+      isOwnMessage: () => false,
+      messageRemoteJid: () => '5511996392685@s.whatsapp.net',
+      canonicalJid: (jid: string) => jid,
+      senderDisplayName: () => 'Dana',
+      isOwnJid: () => false,
+      participantPhone: () => '',
+      contactForJid: () => undefined,
+      phoneForJid: () => ''
+    },
+    viewedOnce: undefined,
+    viewOnceRequested: false,
+    reactionMessagePatch: () => undefined,
+    deletedMessagePatch: () => undefined,
+    editedMessagePatch: () => undefined,
+    secretEncryptedMessagePatch: () => undefined,
+    recordUiMessage: (message: any) => recorded.push(message),
+    quotedFromIncomingMessage: () => undefined
+  }
+}
+
+test('keeps a placeholder for a message WhatsApp delivered but could not decrypt', () => {
+  const recorded: any[] = []
+  const fakeBot = ingestBot(recorded)
+
+  Bot.prototype.recordBaileysMessage.call(fakeBot, {
+    key: { id: 'undecryptable-1', remoteJid: '5511996392685@s.whatsapp.net', fromMe: false },
+    message: undefined,
+    messageStubType: 2, // proto.WebMessageInfo.StubType.CIPHERTEXT
+    messageStubParameters: ['No session found to decrypt message'],
+    messageTimestamp: 1700000000
+  })
+
+  assert.equal(recorded.length, 1, 'the envelope is recorded instead of vanishing')
+  assert.match(recorded[0].text, /לפענח/)
+  assert.equal(recorded[0].id, 'undecryptable-1', 'it keeps the id, so the retry lands on it')
+  assert.equal(recorded[0].undecrypted, 'No session found to decrypt message')
+})
+
+test('still drops envelopes that carry nothing at all (receipts, empty stanzas)', () => {
+  const recorded: any[] = []
+  Bot.prototype.recordBaileysMessage.call(ingestBot(recorded), {
+    key: { id: 'empty-1', remoteJid: '5511996392685@s.whatsapp.net', fromMe: false },
+    message: undefined,
+    messageTimestamp: 1700000000
+  })
+  assert.equal(recorded.length, 0)
+})
+
+test('recordUiMessage emits the new message even when chat enrichment fails', () => {
+  const events: any[] = []
+  const persisted: any[] = []
+  const fakeBot: any = {
+    authKey: 'auth',
+    label: 'test',
+    messages: new Map(),
+    chats: new Map(),
+    events: { emit: (_name: string, payload: any) => events.push(payload) },
+    contactCache: {
+      canonicalJid: (jid: string) => jid,
+      mergeChatJid: () => {},
+      // No chat could be created (e.g. an ignored JID): previously the whole
+      // event was dropped on the floor together with the unread count.
+      ensureChatMeta: async () => undefined
+    },
+    messageStore: { persistSingleMessage: () => {} },
+    publicMessage: (message: any) => message,
+    chatStub: Bot.prototype.chatStub,
+    persistChat: (chat: any) => persisted.push(chat),
+    trimChatCache: () => {}
+  }
+
+  Bot.prototype.recordUiMessage.call(fakeBot, {
+    id: 'm1', jid: '5511996392685@s.whatsapp.net', fromMe: false, sender: 'Dana',
+    text: 'hi', type: 'conversation', timestamp: 1700000000000
+  })
+
+  return new Promise(resolve => setTimeout(resolve, 20)).then(() => {
+    assert.equal(events.length, 1, 'the client hears about the message')
+    assert.equal(events[0].type, 'message')
+    assert.equal(events[0].message.text, 'hi')
+    assert.equal(events[0].chat.jid, '5511996392685@s.whatsapp.net', 'the event still carries a chat')
+  })
+})
+
+test('a decrypted retry replaces the placeholder through a message-update', async () => {
+  const events: any[] = []
+  const fakeBot: any = {
+    authKey: 'auth',
+    label: 'test',
+    messages: new Map([['c@s.whatsapp.net', [{ id: 'm1', jid: 'c@s.whatsapp.net', text: 'לא ניתן היה לפענח', undecrypted: 'No session', type: 'unknown', sender: 'Dana', fromMe: false, timestamp: 1 }]]]),
+    chats: new Map(),
+    events: { emit: (_name: string, payload: any) => events.push(payload) },
+    contactCache: {
+      canonicalJid: (jid: string) => jid,
+      mergeChatJid: () => {},
+      ensureChatMeta: async (jid: string) => ({ jid, name: 'Dana', unread: 0, timestamp: 0 })
+    },
+    messageStore: { persistSingleMessage: () => {} },
+    publicMessage: (message: any) => message,
+    chatStub: Bot.prototype.chatStub,
+    persistChat: () => {},
+    trimChatCache: () => {}
+  }
+
+  Bot.prototype.recordUiMessage.call(fakeBot, {
+    id: 'm1', jid: 'c@s.whatsapp.net', fromMe: false, sender: 'Dana',
+    text: 'decripted at last', type: 'conversation', timestamp: 1
+  })
+  await new Promise(resolve => setTimeout(resolve, 20))
+
+  const stored = fakeBot.messages.get('c@s.whatsapp.net')[0]
+  assert.equal(stored.text, 'decripted at last')
+  assert.equal(stored.undecrypted, undefined, 'the placeholder flag is cleared')
+  const update = events.find(event => event.type === 'message-update')
+  assert.ok(update, 'the open thread is patched, not left as a placeholder')
+  assert.equal(update.id, 'm1')
+})

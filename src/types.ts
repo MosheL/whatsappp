@@ -168,6 +168,12 @@ export type UiMessage = {
   otp?: OtpData
   masked?: MaskedMessageData
   album?: AlbumData
+  /**
+   * Set when WhatsApp delivered the envelope but it could not be decrypted here
+   * (missing Signal session / group sender key), i.e. `text` is a placeholder.
+   * A retried copy of the same id replaces it and clears this field.
+   */
+  undecrypted?: string
   /** Speech-to-text of an audio/video message, persisted in Redis with the message. */
   transcript?: string
   viewOnce?: boolean

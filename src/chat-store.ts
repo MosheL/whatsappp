@@ -2,7 +2,7 @@ import type { UiChat, UiMessage, MessagePatch, ChatStoreDeps } from './types.ts'
 import type { proto } from '@whiskeysockets/baileys'
 import { isJidGroup } from '@whiskeysockets/baileys'
 import type { Chat } from '@whiskeysockets/baileys/lib/Types/Chat.js'
-import { shouldIgnoreUiJid, looksLikeJid, isMaskedPhoneName } from './contact-cache.ts'
+import { shouldIgnoreUiJid, looksLikeJid, isMaskedPhoneName, lidNumber } from './contact-cache.ts'
 import { callTypeLabel, interactivePreviewLabel, isSupportedMessageType, albumPreviewLabel, normalizeTimestamp } from './message-processor.ts'
 import { messageStatusRank, mergeMessagePatch, reactionUserKey } from './message-utils.ts'
 
@@ -180,7 +180,7 @@ export class ChatStore {
     const existing = chats.get(jid)
     const chat: UiChat = existing || {
       jid,
-      displayJid: jid,
+      displayJid: lidNumber(jid) || jid,
       phoneNumber: '',
       name: '',
       lastMessage: '',

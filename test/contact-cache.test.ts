@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { ContactCache, contactName, normalizePhoneJid, looksLikeJid, whatsappName, isMaskedPhoneName } from '../src/contact-cache.ts'
+import { ContactCache, contactName, normalizePhoneJid, looksLikeJid, whatsappName, isMaskedPhoneName, shouldIgnoreUiJid, lidNumber } from '../src/contact-cache.ts'
 
 test('looksLikeJid distinguishes JIDs from real names that contain @', () => {
   assert.equal(looksLikeJid('123456789012345@s.whatsapp.net'), true)
@@ -506,4 +506,30 @@ test('enrichChat replaces a persisted masked name with the phone number', () => 
   const cache = plainCache(new Map())
   cache.enrichChat(chat, '+972∙∙∙∙∙∙∙29')
   assert.equal(chat.name, '972584709929')
+})
+
+test('a LID chat is real: it is kept, shown by its digits and merged later', async () => {
+  const lid = '167993417978058@lid'
+  const phone = '5511996392685@s.whatsapp.net'
+  const chats = new Map<string, any>()
+  const cache = plainCache(new Map(), chats)
+
+  // WhatsApp addresses some 1:1 chats by LID only (privacy). Dropping those JIDs
+  // discarded messages that had decrypted fine - the "losing messages" report.
+  assert.equal(shouldIgnoreUiJid(lid), false)
+  assert.equal(shouldIgnoreUiJid(phone), false)
+  assert.equal(shouldIgnoreUiJid('status@broadcast'), true)
+  assert.equal(shouldIgnoreUiJid('123@newsletter'), true)
+  assert.equal(lidNumber(lid), '167993417978058')
+  assert.equal(lidNumber(phone), '')
+
+  const chat = await cache.ensureChatMeta(lid, '')
+  assert.equal(chat?.jid, lid)
+  assert.equal(chat?.displayJid, '167993417978058', 'no "@lid" leaks into the UI')
+  assert.equal(chat?.name, '167993417978058')
+
+  // Once the LID -> phone mapping is learned the chat is folded into the number.
+  cache.mergeChatJid(lid, phone)
+  assert.equal(chats.has(lid), false)
+  assert.equal(chats.get(phone)?.displayJid, '5511996392685')
 })

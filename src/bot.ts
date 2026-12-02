@@ -1777,6 +1777,26 @@ export class Bot {
 
   // -------- Internal message helpers --------
 
+  /**
+   * Minimal chat for a 'message' event when chat enrichment was not possible.
+   * App.vue upserts `data.chat` before the message, so it must never be null.
+   */
+  chatStub(jid: string, message: UiMessage): UiChat {
+    const name = message.sender && message.sender !== 'אני' ? message.sender : jid.replace(/@.*$/, '')
+    return {
+      jid,
+      displayJid: jid.replace(/@.*$/, ''),
+      phoneNumber: '',
+      name,
+      lastMessage: message.text || '',
+      timestamp: message.timestamp || Date.now(),
+      unread: 0,
+      isGroup: isJidGroup(jid),
+      isMuted: false,
+      isArchived: false
+    }
+  }
+
   publicMessage(message: UiMessage): UiMessage {
     const { raw, ...safe } = message
     safe.downloadable = Boolean(message.media && raw?.message)
@@ -1811,11 +1831,17 @@ export class Bot {
     const messages = this.messages.get(item.jid) || []
     const existingIndex = messages.findIndex(message => message.id === item.id)
     const isNew = existingIndex < 0
+    // A placeholder written for a message we could not decrypt, now replaced by
+    // the retried, decryptable copy (same id): the open UI must be told to swap it.
+    const wasUndecrypted = !isNew && Boolean(messages[existingIndex]?.undecrypted) && !item.undecrypted
     let storedMessage = item
     if (isNew) {
       messages.push(item)
     } else {
       storedMessage = mergeMessagePatch(messages[existingIndex], item)
+      // Only a real copy may clear the placeholder flag (a spread merge keeps a
+      // key the incoming object simply does not carry).
+      if (!item.undecrypted) delete (storedMessage as any).undecrypted
       messages[existingIndex] = storedMessage
     }
     messages.sort((a, b) => a.timestamp - b.timestamp)
@@ -1823,8 +1849,24 @@ export class Bot {
     this.messages.set(item.jid, messages)
     this.messageStore.persistSingleMessage(item.jid, storedMessage)
 
+    const emitStoredMessage = (chat?: UiChat) => {
+      const payload = { type: 'message', bot: this.authKey, message: this.publicMessage(storedMessage), chat: chat || this.chatStub(item.jid, storedMessage) }
+      if (isNew) {
+        this.events.emit('event', payload)
+        return
+      }
+      // Same id already stored: a retried copy of an undecryptable placeholder (or
+      // an echo) must still reach the UI, as a patch, or it would stay a placeholder.
+      if (wasUndecrypted) {
+        this.events.emit('event', { type: 'message-update', bot: this.authKey, jid: item.jid, id: item.id, patch: this.publicMessage(storedMessage) })
+      }
+    }
+
     this.contactCache.ensureChatMeta(item.jid, item.fromMe ? '' : item.sender).then(chat => {
-      if (!chat) return
+      if (!chat) {
+        emitStoredMessage()
+        return
+      }
       const itemTimestamp = storedMessage.timestamp || Date.now()
       const isLatestKnown = itemTimestamp >= (chat.timestamp || 0)
       // Use the most up-to-date message data, not the snapshot captured at call time.
@@ -1862,7 +1904,12 @@ export class Bot {
       if (displayable && options.countUnread && isNew) chat.unread = messageData.fromMe ? chat.unread : chat.unread + 1
       this.persistChat(chat)
       this.trimChatCache()
-      if (isNew) this.events.emit('event', { type: 'message', bot: this.authKey, message: this.publicMessage(messageData), chat })
+      emitStoredMessage(chat)
+    }).catch((err: any) => {
+      // Chat enrichment is cosmetic; the message itself is already stored. Never
+      // let a failure here swallow the event (that used to lose it entirely).
+      console.error(`${this.label}: failed recording chat metadata`, err?.message || err)
+      emitStoredMessage()
     })
     return this.publicMessage(storedMessage)
   }
@@ -1982,15 +2029,41 @@ export class Bot {
     // trace, which is indistinguishable from "WhatsApp lost it". Keep it as an
     // unsupported placeholder and name the content keys we failed to parse, so a
     // proto/version mismatch shows up as a log line and a visible stub instead.
-    if (!displayText && type === 'unknown' && !contact && !masked) {
+    // Baileys does not throw when a message cannot be decrypted: it keeps the
+    // envelope, sets `messageStubType: CIPHERTEXT` and puts the reason in
+    // `messageStubParameters` ("No session found to decrypt message" — a missing
+    // Signal session or group sender key, private *and* group chats alike), after
+    // asking the sender to re-encrypt. Those stubs used to be dropped here for
+    // having no content, which is exactly how a message disappears without trace.
+    // Keep a placeholder under the real id instead: a successful retry arrives
+    // with the same id, so it is merged over the placeholder and pushed to the UI
+    // as an update, and the user sees "waiting" rather than a hole in the thread.
+    let undecryptedReason = ''
+    if (!displayText && !media && !contact && !interactiveData && !otp && !masked && !album && !location) {
+      const stubType = Number((msg as any).messageStubType || 0)
+      const stubParams = ((msg as any).messageStubParameters || []).map((value: any) => String(value)).filter(Boolean)
       const unknownKeys = Object.keys(getMessageContent(msg.message) || {})
-      if (!unknownKeys.length || unknownKeys.every(key => isTransportMessage(key))) return
-      console.warn(`${this.label}: unsupported message content — keeping a placeholder`, {
-        jid,
-        id: msg.key.id,
-        keys: unknownKeys.join(',')
-      })
-      displayText = 'הודעה לא נתמכת'
+      const onlyTransport = !unknownKeys.length || unknownKeys.every(key => isTransportMessage(key))
+      if (stubType === proto.WebMessageInfo.StubType.CIPHERTEXT) {
+        undecryptedReason = stubParams[0] || 'CIPHERTEXT'
+        displayText = 'לא ניתן היה לפענח את ההודעה (מפתח חסר) — ממתין לניסיון חוזר'
+        console.warn(`${this.label}: undecryptable message — keeping a placeholder`, {
+          jid,
+          id: msg.key.id,
+          from: msg.key.participant || msg.key.remoteJid,
+          addingMode: (msg.key as any).addressingMode || (msg as any).addressingMode || '',
+          reason: undecryptedReason
+        })
+      } else if (onlyTransport && type === 'unknown') {
+        return
+      } else if (type === 'unknown') {
+        console.warn(`${this.label}: unsupported message content — keeping a placeholder`, {
+          jid,
+          id: msg.key.id,
+          keys: unknownKeys.join(',')
+        })
+        displayText = 'הודעה לא נתמכת'
+      }
     }
     if (!displayText && !media && !contact && !interactiveData && !otp && !masked && !album && isTransportMessage(type)) return
 
@@ -2021,6 +2094,7 @@ export class Bot {
       location,
       otp,
       masked: masked ? { business: verifiedBusiness || undefined } : undefined,
+      undecrypted: undecryptedReason || undefined,
       album,
       status: msg.status,
       timestamp: normalizeTimestamp(msg.messageTimestamp)
@@ -2857,6 +2931,8 @@ export class Bot {
       for (const m of messages) {
         this.processFullHistoryResponse(m)
         this.recordBaileysMessage(m, { countUnread: type === 'notify' })
+        // An undecryptable stub has no content to transcribe; its retry will.
+        if (!m.message) continue
         try { await this.handleAudioTranscription(m) } catch {}
       }
     })
@@ -2981,14 +3057,18 @@ export class Bot {
         /sender-key-state|group_cipher|GroupCipher|reading 'push'/i.test(msgTxt + ' ' + stackTxt)
 
       if (fromGroup && looksLikeGroupDecrypt) {
-        const last = this.healedGroups.get(remoteJid) || 0
-        const now = Date.now()
-        if (now - last > 10 * 60 * 1000) {
-          this.healedGroups.set(remoteJid, now)
-          await deleteRedisPattern(this.redis, `${this.authKey}:sender-key*${remoteJid}*`)
-        }
+        // Retry once: a sender-key distribution message may have landed while the
+        // first attempt was running. Do NOT wipe `sender-key*` here — the sender
+        // keys are the only material that can decrypt this group, and deleting
+        // them (for every author) turned one transient failure into a permanent
+        // "No session found to decrypt message".
+        console.warn(`${this.label}: group decrypt failed, retrying once`, {
+          jid: remoteJid,
+          id: (mediaMsg?.key as any)?.id,
+          error: msgTxt
+        })
         try { await tryOnce() } catch (e2: any) {
-          console.error(`${this.label}: self-heal failed`, String(e2?.message || e2))
+          console.error(`${this.label}: retry failed`, String(e2?.message || e2))
         }
       } else {
         console.error(`${this.label}: audio transcription failed`, msgTxt)
