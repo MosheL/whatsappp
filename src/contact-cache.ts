@@ -356,8 +356,8 @@ export class ContactCache {
 
   // -------- Chat/LID merge --------
 
-  mergeChatJid(fromJid: string, toJid: string): void {
-    const { chats, onChatEvent, onChatMerge, persistChat } = this.deps
+  mergeChatJid(fromJid: string, toJid: string): void | Promise<void> {
+    const { chats, onChatMerge, persistChat } = this.deps
     if (!fromJid || !toJid || fromJid === toJid) return
     const fromChat = chats.get(fromJid)
     const toChat = chats.get(toJid)
@@ -381,7 +381,7 @@ export class ContactCache {
       chats.delete(fromJid)
       chats.set(toJid, merged)
       persistChat(merged)
-      onChatMerge(fromJid, toJid, merged)
+      return onChatMerge(fromJid, toJid, merged)
     }
   }
 
@@ -542,7 +542,7 @@ export class ContactCache {
   // -------- Cache restore --------
 
   async restoreUiCache(): Promise<void> {
-    const { redis, contactCacheKey, lidCacheKey, label, chats, lidToPhone, chatIndexKey, removeChatStore, restoreMessages, persistChat } = this.deps
+    const { redis, contactCacheKey, lidCacheKey, label, chats, lidToPhone, chatIndexKey, restoreMessages, persistChat } = this.deps
     try {
       // Restore LID → phone mappings
       const rawLids = await redis.hgetall(lidCacheKey)
@@ -561,8 +561,6 @@ export class ContactCache {
         if (!contactName(parsed)) continue
         this.rememberContact(parsed, false)
       }
-      await this.cleanupLidUiCache()
-
       const CHAT_LIMIT = 500
       const chatCacheKey = this.deps.chatCacheKey
       const chatIds = await redis.zrevrange(chatIndexKey, 0, CHAT_LIMIT - 1)
@@ -570,29 +568,21 @@ export class ContactCache {
         ? await redis.hmget(chatCacheKey, ...chatIds)
         : Object.values(await redis.hgetall(chatCacheKey))
 
+      const aliases: Array<[string, string]> = []
       for (const raw of rawChats || []) {
         if (!raw) continue
         const chat: UiChat = JSON.parse(raw)
         const hadPersistedTyping = 'typing' in chat || 'typingTimestamp' in chat
         delete chat.typing
         delete chat.typingTimestamp
-        if (isLidJid(chat.jid)) {
-          const phone = lidToPhone.get(chat.jid)
-          if (phone) this.mergeChatJid(chat.jid, phone)
-          else await removeChatStore(chat.jid)
-          continue
-        }
         chat.avatarUrl = ''
         const storedJid = chat.jid
         const canonicalJid = this.canonicalJid(storedJid)
         if (canonicalJid !== storedJid) {
           chats.set(storedJid, chat)
-          this.mergeChatJid(storedJid, canonicalJid)
+          aliases.push([storedJid, canonicalJid])
           continue
         }
-        if (chat.phoneNumber) chat.displayJid = displayPhone(chat.phoneNumber)
-        else chat.displayJid ||= chat.jid
-        chat.phoneNumber ||= chat.displayJid !== chat.jid ? chat.displayJid : ''
         this.enrichChat(chat)
         if (chat?.jid && (chat.timestamp || chat.lastMessage)) {
           chats.set(chat.jid, chat)
@@ -600,29 +590,12 @@ export class ContactCache {
         }
       }
 
+      // Both copies of the chat must be loaded before moving its message history.
+      for (const [storedJid, canonicalJid] of aliases) await this.mergeChatJid(storedJid, canonicalJid)
       await restoreMessages()
     } catch (err: any) {
       console.error(`${label}: failed restoring UI cache`, err.message)
     }
-  }
-
-  async cleanupLidUiCache(): Promise<void> {
-    const { redis, lidToPhone, chatIndexKey, removeMessageStore } = this.deps
-    const chatCacheKey = this.deps.chatCacheKey
-    const [indexedIds, cachedIds] = await Promise.all([redis.zrange(chatIndexKey, 0, -1), redis.hkeys(chatCacheKey)])
-    const chatIds = [...new Set([...indexedIds, ...cachedIds])]
-    const tx = redis.multi()
-    for (const jid of chatIds.filter(isLidJid)) {
-      const phone = lidToPhone.get(jid)
-      if (phone) {
-        this.mergeChatJid(jid, phone)
-      } else {
-        tx.hdel(chatCacheKey, jid)
-        tx.zrem(chatIndexKey, jid)
-        await removeMessageStore(jid)
-      }
-    }
-    await tx.exec()
   }
 
   upsertContact(contact: Partial<Contact>): void {

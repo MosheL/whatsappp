@@ -60,13 +60,20 @@ export class MessageStore {
 
   // -------- Persistence --------
 
-  persistSingleMessage(jid: string, message: UiMessage): void {
+  persistSingleMessage(jid: string, message: UiMessage, { ifAbsent = false } = {}): void {
     const { redis, messagePayloadKey, messageIndexKey } = this.deps
-    redis
-      .multi()
-      .set(messagePayloadKey(jid, message.id), JSON.stringify(message))
-      .zadd(messageIndexKey(jid), message.timestamp || 0, message.id)
-      .exec()
+    const key = messagePayloadKey(jid, message.id)
+    const payload = JSON.stringify(message)
+    const index = messageIndexKey(jid)
+    const timestamp = message.timestamp || 0
+    const tx = redis.multi()
+    if (ifAbsent) {
+      // A decrypted upsert may have reached Redis after the initial lookup.
+      tx.set(key, payload, 'NX').zadd(index, 'NX', timestamp, message.id)
+    } else {
+      tx.set(key, payload).zadd(index, timestamp, message.id)
+    }
+    tx.exec()
       .then(() => this.trimMessageStore(jid))
       .catch((err: any) => console.error(`${this.deps.label}: failed saving message`, err.message))
   }
@@ -105,22 +112,35 @@ export class MessageStore {
     if (!fromJid || !toJid || fromJid === toJid) return
     const ids = await redis.zrange(messageIndexKey(fromJid), 0, -1)
     const raw = ids.length ? await redis.mget(...ids.map(id => messagePayloadKey(fromJid, id))) : []
+    const source = (raw as (string | null)[])
+      .filter((payload): payload is string => Boolean(payload))
+      .map(payload => JSON.parse(payload) as UiMessage)
+    const placeholders = source.filter(message => message.undecrypted)
     const tx = redis.multi()
-    for (let index = 0; index < ids.length; index++) {
-      if (!raw[index]) continue
-      const message = JSON.parse(raw[index])
+    for (const message of source) {
       message.jid = toJid
       message.key = { ...(message.key || {}), remoteJid: toJid }
-      tx
-        .set(messagePayloadKey(toJid, ids[index]), JSON.stringify(message))
-        .zadd(messageIndexKey(toJid), message.timestamp || 0, ids[index])
-        .del(messagePayloadKey(fromJid, ids[index]))
+    }
+    // Queue these first so each SET NX result identifies a retained destination copy.
+    for (const message of placeholders) {
+      tx.set(messagePayloadKey(toJid, message.id), JSON.stringify(message), 'NX')
+    }
+    for (const message of source) {
+      if (message.undecrypted) {
+        tx.zadd(messageIndexKey(toJid), 'NX', message.timestamp || 0, message.id)
+      } else {
+        tx.set(messagePayloadKey(toJid, message.id), JSON.stringify(message))
+          .zadd(messageIndexKey(toJid), message.timestamp || 0, message.id)
+      }
+      tx.del(messagePayloadKey(fromJid, message.id))
     }
     tx.del(messageIndexKey(fromJid))
-    await tx.exec()
+    const results = await tx.exec()
+    const retainedIds = new Set(placeholders.filter((_, index) => results[index][1] === null).map(message => message.id))
 
-    const merged = new Map<string, UiMessage>()
-    for (const message of [...(messages.get(toJid) || []), ...(messages.get(fromJid) || [])]) {
+    const merged = new Map((messages.get(toJid) || []).map(message => [message.id, message]))
+    for (const message of messages.get(fromJid) || []) {
+      if (message.undecrypted && (merged.has(message.id) || retainedIds.has(message.id))) continue
       merged.set(message.id, { ...message, jid: toJid, key: { ...(message.key || {}), remoteJid: toJid } })
     }
     const recent = [...merged.values()]

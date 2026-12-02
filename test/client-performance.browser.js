@@ -122,6 +122,10 @@ try {
   await until("document.querySelectorAll('.chat-item').length===1 && document.querySelector('.chat-item').textContent.includes('Contact 1999')")
   await evaluate(`fixture.push({type:'connection',bot:'bot1',status:{id:'account@s.whatsapp.net',unreadSessionCount:2}})`)
   assert.equal(await evaluate("[...document.querySelectorAll('.client-tabs button')].find(b => b.classList.contains('active'))?.textContent.includes('Client One')"), true)
+  await evaluate(`fixture.push({type:'connection',bot:'bot1',status:{connection:'qr',qr:'fixture-qr'}})`)
+  await until("document.querySelector('.qr-panel img')?.src.startsWith('data:image/png')")
+  await evaluate(`fixture.push({type:'connection',bot:'bot1',status:{connection:'close',qr:'fixture-qr'}})`)
+  await until("!document.querySelector('.qr-panel')")
   await evaluate(`document.querySelector('.menu-search').value=''; document.querySelector('.menu-search').dispatchEvent(new Event('input',{bubbles:true}))`)
   await until("document.querySelectorAll('.chat-item').length>1")
   // Start another conversation load, then switch clients before it finishes.

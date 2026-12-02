@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { proto } from '@whiskeysockets/baileys'
 import { Bot, linkPreviewUrlFromText } from '../src/bot.ts'
 import { MESSAGE_EDIT_WINDOW_MS } from '../src/message-utils.ts'
 import { messageLocation } from '../src/message-processor.ts'
@@ -1769,7 +1770,7 @@ test('status reports whether the account is linked', () => {
 // retry. The retry arrives with the same key id. Dropping the stub - as we did -
 // is the silent loss reported as "messages disappear", in 1:1 chats and groups.
 
-function ingestBot(recorded: any[]) {
+function ingestBot(recorded: any[], getStoredMessage: (jid: string, id: string) => Promise<unknown> = async () => undefined) {
   return {
     label: 'test',
     contactCache: {
@@ -1788,19 +1789,20 @@ function ingestBot(recorded: any[]) {
     deletedMessagePatch: () => undefined,
     editedMessagePatch: () => undefined,
     secretEncryptedMessagePatch: () => undefined,
+    messageStore: { getStoredMessage },
     recordUiMessage: (message: any) => recorded.push(message),
     quotedFromIncomingMessage: () => undefined
   }
 }
 
-test('keeps a placeholder for a message WhatsApp delivered but could not decrypt', () => {
+test('keeps a placeholder for a message WhatsApp delivered but could not decrypt', async () => {
   const recorded: any[] = []
   const fakeBot = ingestBot(recorded)
 
-  Bot.prototype.recordBaileysMessage.call(fakeBot, {
+  await Bot.prototype.recordBaileysMessage.call(fakeBot, {
     key: { id: 'undecryptable-1', remoteJid: '5511996392685@s.whatsapp.net', fromMe: false },
     message: undefined,
-    messageStubType: 2, // proto.WebMessageInfo.StubType.CIPHERTEXT
+    messageStubType: proto.WebMessageInfo.StubType.CIPHERTEXT,
     messageStubParameters: ['No session found to decrypt message'],
     messageTimestamp: 1700000000
   })
@@ -1809,6 +1811,22 @@ test('keeps a placeholder for a message WhatsApp delivered but could not decrypt
   assert.match(recorded[0].text, /לפענח/)
   assert.equal(recorded[0].id, 'undecryptable-1', 'it keeps the id, so the retry lands on it')
   assert.equal(recorded[0].undecrypted, 'No session found to decrypt message')
+})
+
+test('a ciphertext upsert leaves a decrypted message in Redis alone', async () => {
+  const recorded: any[] = []
+  const fakeBot = ingestBot(recorded, async (jid, id) => {
+    assert.equal(jid, '5511996392685@s.whatsapp.net')
+    assert.equal(id, 'm1')
+    return { id, jid, text: 'decrypted' }
+  })
+
+  await Bot.prototype.recordBaileysMessage.call(fakeBot, {
+    key: { id: 'm1', remoteJid: '5511996392685@s.whatsapp.net' },
+    messageStubType: proto.WebMessageInfo.StubType.CIPHERTEXT,
+    messageTimestamp: 1700000000
+  })
+  assert.deepEqual(recorded, [])
 })
 
 test('still drops envelopes that carry nothing at all (receipts, empty stanzas)', () => {
@@ -1859,6 +1877,7 @@ test('recordUiMessage emits the new message even when chat enrichment fails', ()
 
 test('a decrypted retry replaces the placeholder through a message-update', async () => {
   const events: any[] = []
+  const persisted: any[] = []
   const fakeBot: any = {
     authKey: 'auth',
     label: 'test',
@@ -1870,7 +1889,7 @@ test('a decrypted retry replaces the placeholder through a message-update', asyn
       mergeChatJid: () => {},
       ensureChatMeta: async (jid: string) => ({ jid, name: 'Dana', unread: 0, timestamp: 0 })
     },
-    messageStore: { persistSingleMessage: () => {} },
+    messageStore: { persistSingleMessage: (_jid: string, message: any) => persisted.push(message) },
     publicMessage: (message: any) => message,
     chatStub: Bot.prototype.chatStub,
     persistChat: () => {},
@@ -1889,4 +1908,11 @@ test('a decrypted retry replaces the placeholder through a message-update', asyn
   const update = events.find(event => event.type === 'message-update')
   assert.ok(update, 'the open thread is patched, not left as a placeholder')
   assert.equal(update.id, 'm1')
+
+  const duplicate = Bot.prototype.recordUiMessage.call(fakeBot, {
+    ...stored, text: 'ciphertext placeholder', type: 'unknown', undecrypted: 'No session'
+  })
+  assert.equal(duplicate.text, stored.text, 'a late ciphertext duplicate leaves the recovered text intact')
+  assert.equal(fakeBot.messages.get(stored.jid)[0], stored)
+  assert.deepEqual(persisted, [stored])
 })

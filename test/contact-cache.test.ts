@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { ContactCache, contactName, normalizePhoneJid, looksLikeJid, whatsappName, isMaskedPhoneName, shouldIgnoreUiJid, lidNumber } from '../src/contact-cache.ts'
+import type { ContactCacheDeps } from '../src/types.ts'
 
 test('looksLikeJid distinguishes JIDs from real names that contain @', () => {
   assert.equal(looksLikeJid('123456789012345@s.whatsapp.net'), true)
@@ -34,8 +35,6 @@ test('upserting group metadata keeps a subject containing @ and overwrites a sta
     loadAvatar: async () => {},
     persistChat: chat => persisted.push(chat),
     trimChatCache: () => {},
-    removeChatStore: async () => {},
-    removeMessageStore: async () => {},
     removeNonChat: () => {},
     restoreMessages: async () => {}
   })
@@ -68,8 +67,6 @@ test('enrichChat keeps a group name that contains @', () => {
     loadAvatar: async () => {},
     persistChat: () => {},
     trimChatCache: () => {},
-    removeChatStore: async () => {},
-    removeMessageStore: async () => {},
     removeNonChat: () => {},
     restoreMessages: async () => {}
   })
@@ -111,10 +108,7 @@ test('restored device-qualified chat is merged into its base phone chat', async 
     hgetall: async (key: string) => key === 'chats' ? { [deviceJid]: JSON.stringify(chat) } : {},
     hdel: async () => 0,
     zrevrange: async () => [deviceJid],
-    hmget: async () => [JSON.stringify(chat)],
-    zrange: async () => [deviceJid],
-    hkeys: async () => [deviceJid],
-    multi: () => ({ hdel() { return this }, zrem() { return this }, exec: async () => [] })
+    hmget: async () => [JSON.stringify(chat)]
   }
   const cache = new ContactCache({
     redis,
@@ -130,14 +124,15 @@ test('restored device-qualified chat is merged into its base phone chat', async 
     lidToPhone: new Map(),
     chats,
     onChatEvent: () => {},
-    onChatMerge: fromJid => removed.push(fromJid),
+    onChatMerge: async fromJid => {
+      await new Promise(resolve => setImmediate(resolve))
+      removed.push(fromJid)
+    },
     loadAvatar: async () => {},
     persistChat: () => {},
     trimChatCache: () => {},
-    removeChatStore: async () => {},
-    removeMessageStore: async () => {},
     removeNonChat: () => {},
-    restoreMessages: async () => {}
+    restoreMessages: async () => { assert.deepEqual(removed, [deviceJid]) }
   })
 
   await cache.restoreUiCache()
@@ -171,8 +166,6 @@ test('call events from another device are routed to the remote caller', async ()
     loadAvatar: async () => {},
     persistChat: () => {},
     trimChatCache: () => {},
-    removeChatStore: async () => {},
-    removeMessageStore: async () => {},
     removeNonChat: () => {},
     restoreMessages: async () => {}
   })
@@ -216,8 +209,6 @@ test('does not wipe the saved name when a later sync carries only the WhatsApp p
     loadAvatar: async () => {},
     persistChat: () => {},
     trimChatCache: () => {},
-    removeChatStore: async () => {},
-    removeMessageStore: async () => {},
     removeNonChat: () => {},
     restoreMessages: async () => {}
   })
@@ -257,8 +248,6 @@ test('prefers a named contact over a non-mapped LID contact when the LID version
     loadAvatar: async () => {},
     persistChat: () => {},
     trimChatCache: () => {},
-    removeChatStore: async () => {},
-    removeMessageStore: async () => {},
     removeNonChat: () => {},
     restoreMessages: async () => {}
   })
@@ -287,8 +276,6 @@ test('rememberGroupParticipants does nothing before the socket is connected (the
     loadAvatar: async () => {},
     persistChat: () => {},
     trimChatCache: () => {},
-    removeChatStore: async () => {},
-    removeMessageStore: async () => {},
     removeNonChat: () => {},
     restoreMessages: async () => {}
   })
@@ -332,8 +319,6 @@ test('clears and emits stale typing presence when no stop event arrives', contex
     loadAvatar: async () => {},
     persistChat: () => {},
     trimChatCache: () => {},
-    removeChatStore: async () => {},
-    removeMessageStore: async () => {},
     removeNonChat: () => {},
     restoreMessages: async () => {}
   })
@@ -371,8 +356,6 @@ test('groupReadOnly marks announcement groups read-only unless the account is an
     loadAvatar: async () => {},
     persistChat: () => {},
     trimChatCache: () => {},
-    removeChatStore: async () => {},
-    removeMessageStore: async () => {},
     removeNonChat: () => {},
     restoreMessages: async () => {}
   })
@@ -412,8 +395,6 @@ test('signals a profile-photo change only when the image actually changed', () =
     onAvatarChanged: value => changed.push(value),
     persistChat: () => {},
     trimChatCache: () => {},
-    removeChatStore: async () => {},
-    removeMessageStore: async () => {},
     removeNonChat: () => {},
     restoreMessages: async () => {}
   })
@@ -441,7 +422,7 @@ test('signals a profile-photo change only when the image actually changed', () =
 
 // WhatsApp hands linked devices a *masked* phone number as the display name of
 // some accounts ("+972∙∙∙∙∙∙∙29"); it must never win over the real number we know.
-function plainCache(contacts: Map<string, any>, chats = new Map<string, any>()) {
+function plainCache(contacts: Map<string, any>, chats = new Map<string, any>(), overrides: Partial<ContactCacheDeps> = {}) {
   return new ContactCache({
     redis: {},
     label: 'test',
@@ -460,10 +441,9 @@ function plainCache(contacts: Map<string, any>, chats = new Map<string, any>()) 
     loadAvatar: async () => {},
     persistChat: () => {},
     trimChatCache: () => {},
-    removeChatStore: async () => {},
-    removeMessageStore: async () => {},
     removeNonChat: () => {},
-    restoreMessages: async () => {}
+    restoreMessages: async () => {},
+    ...overrides
   })
 }
 
@@ -532,4 +512,28 @@ test('a LID chat is real: it is kept, shown by its digits and merged later', asy
   cache.mergeChatJid(lid, phone)
   assert.equal(chats.has(lid), false)
   assert.equal(chats.get(phone)?.displayJid, '5511996392685')
+})
+
+test('restores a LID-only chat and loads its history from the original JID', async () => {
+  const lid = '167993417978058@lid'
+  const chats = new Map()
+  const messages = new Map([[lid, ['hello']]])
+  let restored: string[] = []
+  const cache = plainCache(new Map(), chats, {
+    redis: {
+      hgetall: async () => ({}),
+      zrevrange: async () => [lid],
+      hmget: async () => [JSON.stringify({ jid: lid, lastMessage: 'hello', timestamp: 10 })]
+    },
+    lidCacheKey: 'lids',
+    restoreMessages: async () => {
+      restored = [...chats.keys()].flatMap(jid => messages.get(jid) || [])
+    }
+  })
+
+  await cache.restoreUiCache()
+
+  assert.equal(chats.get(lid)?.displayJid, '167993417978058')
+  assert.equal(chats.get(lid)?.phoneNumber, '')
+  assert.deepEqual(restored, ['hello'])
 })

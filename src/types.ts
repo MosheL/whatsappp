@@ -366,14 +366,12 @@ export type ContactCacheDeps = {
   lidToPhone: Map<string, string>
   chats: Map<string, UiChat>
   onChatEvent: (chat: UiChat) => void
-  onChatMerge: (fromJid: string, toJid: string, chat: UiChat) => void
+  onChatMerge: (fromJid: string, toJid: string, chat: UiChat) => void | Promise<void>
   loadAvatar: (jid: string) => Promise<string | void>
   /** Called when a contact's profile photo changed (new image available). */
   onAvatarChanged?: (jid: string) => void
   persistChat: (chat: UiChat) => void
   trimChatCache: () => void
-  removeChatStore: (jid: string) => Promise<void>
-  removeMessageStore: (jid: string) => Promise<void>
   removeNonChat: (jid: string) => void
   restoreMessages: () => Promise<void>
 }

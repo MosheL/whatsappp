@@ -27,10 +27,18 @@ function createRedis(messages: any[] = []) {
     get: async (key: string) => payloads.get(key) || null,
     zrem: async () => 0,
     multi: () => {
-      const operations: (() => void)[] = []
+      const operations: (() => unknown)[] = []
       const tx = {
-        set(key: string, value: string) { operations.push(() => payloads.set(key, value)); return tx },
-        zadd(key: string, _score: number, id: string) {
+        set(key: string, value: string, mode?: 'NX') {
+          operations.push(() => {
+            if (mode === 'NX' && payloads.has(key)) return null
+            payloads.set(key, value)
+            return 'OK'
+          })
+          return tx
+        },
+        zadd(key: string, scoreOrMode: number | 'NX', scoreOrId: number | string, member?: string) {
+          const id = scoreOrMode === 'NX' ? member! : String(scoreOrId)
           operations.push(() => {
             const jid = key.replace('index:', '')
             const ids = indexes.get(jid) || []
@@ -54,7 +62,7 @@ function createRedis(messages: any[] = []) {
           })
           return tx
         },
-        exec: async () => { operations.forEach(operation => operation()); return [] }
+        exec: async () => operations.map(operation => [null, operation()])
       }
       return tx
     }
@@ -64,7 +72,11 @@ function createRedis(messages: any[] = []) {
 function createStore(options: { messages?: any[]; sock?: any; memory?: any[] } = {}) {
   const stored = options.messages || []
   const memory = new Map<string, any[]>()
-  if (options.memory) memory.set('chat', options.memory)
+  for (const message of options.memory || []) {
+    const recent = memory.get(message.jid) || []
+    recent.push(message)
+    memory.set(message.jid, recent)
+  }
   return new MessageStore({
     redis: createRedis(stored),
     label: 'test',
@@ -157,4 +169,25 @@ test('mergeMessageStore moves orphaned messages to the canonical chat', async ()
   assert.equal(result.length, 1)
   assert.equal(result[0].jid, toJid)
   assert.equal(result[0].key.remoteJid, toJid)
+})
+
+test('a ciphertext write cannot replace a decrypted payload already in Redis', async () => {
+  const message = { jid: 'chat', id: 'm1', text: 'decrypted', timestamp: 10 }
+  const store = createStore({ messages: [message] })
+  store.persistSingleMessage('chat', { ...message, text: 'placeholder', undecrypted: 'No session' } as any, { ifAbsent: true })
+
+  assert.deepEqual(await store.getStoredMessage('chat', 'm1'), message)
+})
+
+test('merging a LID chat keeps decrypted copies already stored under the phone JID', async () => {
+  const lid = '167993417978058@lid'
+  const phone = '5511996392685@s.whatsapp.net'
+  const decrypted = { jid: phone, id: 'm1', text: 'decrypted', timestamp: 10 }
+  const placeholder = { ...decrypted, jid: lid, text: 'placeholder', undecrypted: 'No session' }
+  const store = createStore({ messages: [decrypted, placeholder], memory: [placeholder] })
+
+  await store.mergeMessageStore(lid, phone)
+
+  assert.deepEqual(await store.getStoredMessage(phone, 'm1'), decrypted)
+  assert.deepEqual(await store.getStoredMessages(phone, 10), [decrypted])
 })

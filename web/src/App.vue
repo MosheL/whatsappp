@@ -196,7 +196,8 @@ function botOptionLabel(bot) {
 }
 
 async function botConnectionAction(action) {
-  const bot = selectedBot.value
+  const previousBot = currentBot.value
+  const bot = previousBot?.id
   if (!bot || connectionBusy.value) return
   connectionBusy.value = true
   try {
@@ -205,7 +206,11 @@ async function botConnectionAction(action) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ bot })
     })
-    if (Array.isArray(data.bots) && selectedBot.value === bot) await setBots(data.bots)
+    const updatedBot = Array.isArray(data.bots) && data.bots.find(item => item.id === bot)
+    // A status push can arrive while this HTTP response is in flight.
+    if (updatedBot && currentBot.value === previousBot) {
+      await setBots(bots.value.map(item => item.id === bot ? updatedBot : item))
+    }
     if (action === 'unlink') {
       // The server dropped the stored history with the session.
       chats.value = []
@@ -408,11 +413,11 @@ function api(path, options = {}) {
 }
 
 async function refreshQr(bot) {
-  if (!bot?.qr) return
-  qrImages.value = {
-    ...qrImages.value,
-    [bot.id]: await QRCode.toDataURL(bot.qr, { margin: 1, width: 220 })
-  }
+  if (bot.connection !== 'qr' || !bot.qr || qrImages.value[bot.id]?.code === bot.qr) return
+  const image = await QRCode.toDataURL(bot.qr, { margin: 1, width: 220 })
+  const latest = bots.value.find(item => item.id === bot.id)
+  if (latest?.connection !== 'qr' || latest.qr !== bot.qr) return
+  qrImages.value = { ...qrImages.value, [bot.id]: { code: bot.qr, image } }
 }
 
 async function setBots(nextBots) {
@@ -2132,9 +2137,9 @@ onUnmounted(() => {
         <button class="icon-button" type="button" title="יציאה" @click="logout">יציאה</button>
       </header>
 
-      <section v-if="currentBot?.qr" class="qr-panel">
-        <img :src="qrImages[currentBot.id]" alt="קוד התחברות" />
-        <strong>סריקה</strong>
+      <section v-if="currentBot?.connection === 'qr' && currentBot.qr" class="qr-panel">
+        <img v-if="qrImages[currentBot.id]?.code === currentBot.qr" :src="qrImages[currentBot.id].image" alt="קוד התחברות" />
+        <strong>בטלפון, פתחו את WhatsApp ובחרו מכשירים מקושרים ← קישור מכשיר</strong>
       </section>
 
       <div ref="chatMenuRef" class="chat-menu">
@@ -2183,7 +2188,6 @@ onUnmounted(() => {
               <i v-if="connectionInfo.tone === 'off'" class="bot-state-dot" aria-hidden="true"></i>
               <span>{{ connectionInfo.text }}</span>
             </div>
-            <span v-if="currentBot.connection === 'qr'" class="menu-wa-hint">טלפון ← WhatsApp ← מכשירים מקושרים ← קישור מכשיר</span>
             <div class="menu-wa-actions">
               <button v-if="canConnect" type="button" :disabled="connectionBusy" @click="connectBot">{{ connectionBusy ? 'מתחבר…' : 'התחבר' }}</button>
               <button v-if="canDisconnect" type="button" :disabled="connectionBusy" @click="disconnectBot">{{ connectionBusy ? 'מתנתק…' : 'התנתק' }}</button>

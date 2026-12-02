@@ -130,6 +130,32 @@ test('status pushes preserve API client IDs and selection when the account ID ch
   assert.deepEqual(stored, ['bot2', 'bot2'])
 })
 
+test('connection actions preserve newer websocket status for every bot', async () => {
+  let resolveAction
+  const bots = ref([{ id: 'bot1', connection: 'disconnected' }, { id: 'bot2', connection: 'open' }])
+  const context = harness(['botConnectionAction', 'handleSocketEvent', 'setBots'], {
+    authenticated: ref(true), bots, selectedBot: ref('bot1'), connectionBusy: ref(false),
+    currentBot: { get value() { return bots.value.find(bot => bot.id === 'bot1') } },
+    localStorage: { setItem() {} }, refreshQr: async () => {},
+    api: () => new Promise(resolve => { resolveAction = resolve }),
+    loadContacts: async () => {}, loadChats: async () => {},
+    Toast: { success() {}, error(message) { assert.fail(message) } }
+  })
+  const connect = context.botConnectionAction('connect')
+  await context.handleSocketEvent({ type: 'connection', bot: 'bot1', status: { connection: 'open' } })
+  await context.handleSocketEvent({ type: 'connection', bot: 'bot2', status: { connection: 'close' } })
+  resolveAction({ bots: [{ id: 'bot1', connection: 'connecting' }, { id: 'bot2', connection: 'open' }] })
+  await connect
+  assert.equal(bots.value[0].connection, 'open')
+  assert.equal(bots.value[1].connection, 'close')
+
+  const disconnect = context.botConnectionAction('disconnect')
+  resolveAction({ bots: [{ id: 'bot1', connection: 'disconnected' }, { id: 'bot2', connection: 'open' }] })
+  await disconnect
+  assert.equal(bots.value[0].connection, 'disconnected', 'HTTP remains a fallback without a push')
+  assert.equal(bots.value[1].connection, 'close')
+})
+
 test('background chat refresh keeps content visible and preserves it on network failure', async () => {
   let rejectRequest
   const chats = [{ jid: 'chat', unread: 3 }]

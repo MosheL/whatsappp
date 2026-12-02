@@ -188,7 +188,6 @@ button {
 /* Rarely used account actions (link / unlink the device) - collapsed into the menu */
 .menu-wa { border-top: 1px solid #eef1f3; display: grid; gap: 6px; margin-top: 6px; padding-top: 8px }
 .menu-wa-state { align-items: center; color: #36454f; display: flex; font-size: 12px; gap: 6px }
-.menu-wa-hint { color: #8a6d00; font-size: 11px }
 .menu-wa-actions { display: flex; gap: 6px }
 .menu-wa-actions button { background: #166a5b; border: 0; border-radius: 6px; color: #fff; font-size: 12px; min-height: 28px; padding: 0 10px }
 .menu-wa-actions button.danger { background: #fff; border: 1px solid #e4b4b0; color: #b42318 }
@@ -198,6 +197,7 @@ button {
   background: #ffffff;
   border: 1px solid #e0c878;
   border-radius: 6px;
+  flex: none;
   height: 112px;
   width: 112px;
 }

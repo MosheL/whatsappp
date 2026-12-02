@@ -355,10 +355,13 @@ export class Bot {
         this.events.emit('event', { type: 'chat', bot: authKey, chat })
         this.emitStatusDebounced()
       },
-      onChatMerge: (fromJid: string, toJid: string, chat: UiChat) => {
-        redis.multi().hdel(this.chatCacheKey, fromJid).zrem(this.chatIndexKey, fromJid).exec().catch(() => {})
-        this.messageStore.mergeMessageStore(fromJid, toJid)
-          .catch((err: any) => console.error(`${label}: failed merging message store`, { fromJid, toJid, error: err.message }))
+      onChatMerge: async (fromJid: string, toJid: string, chat: UiChat) => {
+        try {
+          await this.messageStore.mergeMessageStore(fromJid, toJid)
+          await redis.multi().hdel(this.chatCacheKey, fromJid).zrem(this.chatIndexKey, fromJid).exec()
+        } catch (err: any) {
+          console.error(`${label}: failed merging message store`, { fromJid, toJid, error: err.message })
+        }
         this.events.emit('event', { type: 'chat-merge', bot: authKey, fromJid, toJid, chat })
       },
       loadAvatar: (jid: string) => this.loadAvatar(jid),
@@ -368,8 +371,6 @@ export class Bot {
       },
       persistChat: (chat: UiChat) => this.persistChat(chat),
       trimChatCache: () => this.trimChatCache(),
-      removeChatStore: (jid: string) => this.removeChatStore(jid),
-      removeMessageStore: (jid: string) => this.messageStore.removeMessageStore(jid),
       removeNonChat: (jid: string) => this.removeNonChat(jid),
       restoreMessages: () => this.messageStore.restoreRecentMessages()
     })
@@ -1830,24 +1831,26 @@ export class Bot {
     const displayable = Boolean(item.text || item.media || item.contact || item.interactiveData || item.call || item.linkPreview || item.location || item.otp || item.masked || item.album) && !isTransportMessage(item.type)
     const messages = this.messages.get(item.jid) || []
     const existingIndex = messages.findIndex(message => message.id === item.id)
+    const existing = messages[existingIndex]
+    if (item.undecrypted && existing && !existing.undecrypted) return this.publicMessage(existing)
     const isNew = existingIndex < 0
     // A placeholder written for a message we could not decrypt, now replaced by
     // the retried, decryptable copy (same id): the open UI must be told to swap it.
-    const wasUndecrypted = !isNew && Boolean(messages[existingIndex]?.undecrypted) && !item.undecrypted
+    const wasUndecrypted = Boolean(existing?.undecrypted) && !item.undecrypted
     let storedMessage = item
     if (isNew) {
       messages.push(item)
     } else {
-      storedMessage = mergeMessagePatch(messages[existingIndex], item)
+      storedMessage = mergeMessagePatch(existing, item)
       // Only a real copy may clear the placeholder flag (a spread merge keeps a
       // key the incoming object simply does not carry).
-      if (!item.undecrypted) delete (storedMessage as any).undecrypted
+      if (!item.undecrypted) delete storedMessage.undecrypted
       messages[existingIndex] = storedMessage
     }
     messages.sort((a, b) => a.timestamp - b.timestamp)
     while (messages.length > MEMORY_MESSAGE_LIMIT) messages.shift()
     this.messages.set(item.jid, messages)
-    this.messageStore.persistSingleMessage(item.jid, storedMessage)
+    this.messageStore.persistSingleMessage(item.jid, storedMessage, { ifAbsent: Boolean(item.undecrypted) })
 
     const emitStoredMessage = (chat?: UiChat) => {
       const payload = { type: 'message', bot: this.authKey, message: this.publicMessage(storedMessage), chat: chat || this.chatStub(item.jid, storedMessage) }
@@ -2073,7 +2076,7 @@ export class Bot {
     let sender = fromMe ? 'אני' : this.contactCache.senderDisplayName(msg.key, msg.pushName || jid)
     if (!fromMe && (!sender || /^\+?[\d\- ]+$/.test(sender)) && verifiedBusiness && !isMaskedPhoneName(verifiedBusiness)) sender = verifiedBusiness
 
-    this.recordUiMessage({
+    const item: UiMessage = {
       id: msg.key.id || `${Date.now()}`,
       jid,
       key: { ...msg.key, remoteJid: jid } as WAMessageKey,
@@ -2098,7 +2101,16 @@ export class Bot {
       album,
       status: msg.status,
       timestamp: normalizeTimestamp(msg.messageTimestamp)
-    }, options)
+    }
+    if (item.undecrypted) {
+      // The recent-message cache may have evicted a decrypted copy of this ID.
+      return this.messageStore.getStoredMessage(jid, item.id).then(existing => {
+        if (!existing) this.recordUiMessage(item, options)
+      }).catch((err: any) => {
+        console.error(`${this.label}: failed checking for a stored copy of an undecryptable message`, err?.message || err)
+      })
+    }
+    this.recordUiMessage(item, options)
   }
 
   // -------- Patch helpers --------
@@ -2630,6 +2642,7 @@ export class Bot {
           console.log(`${this.label}: ignoring close from a superseded socket (status ${err?.output?.statusCode || 'unknown'})`)
           return
         }
+        this.qr = ''
         // A socket the UI dropped on purpose must not flash "reconnecting" first.
         if (this.enabled) {
           this.connection = 'close'
@@ -2655,7 +2668,6 @@ export class Bot {
 
         // Closed from the UI on purpose: keep the session, but stop reconnecting.
         if (!this.enabled) {
-          this.qr = ''
           this.connection = 'disconnected'
           this.emitStatus()
           return
