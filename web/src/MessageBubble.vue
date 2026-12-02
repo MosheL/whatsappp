@@ -6,7 +6,7 @@ import {
   mediaLabel, mediaKind, isDownloadableMedia,
   loadedMediaUrl as renderLoadedMediaUrl,
   mediaFileName, mediaPreviewStyle, mediaSizeStyle, hasMediaPreview,
-  mediaActionLabel, senderNumberLabel, isCallMessage,
+  mediaActionLabel, senderNumberLabel, showsSenderNumber, isCallMessage,
   isContactMessage, contactDisplayName, contactPhone, hasMultipleContacts, contactEntryPhone,
   shouldShowMessageStatus, groupedReactions,
   formatMessageText,
@@ -83,7 +83,7 @@ const reactionGroups = computed(() => groupedReactions(props.message))
         <div v-if=" isForwardedMessage(message)" class="forwarded-label">הועברה</div>
         <strong v-if="!message.fromMe" class="sender-line">
           <span>{{ message.sender }}</span>
-          <small v-if="senderNumberLabel(message)">{{ senderNumberLabel(message) }}</small>
+          <small v-if="showsSenderNumber(message)">{{ senderNumberLabel(message) }}</small>
         </strong>
         <div v-if=" message.quoted" class="quoted-message" @click="emit('scroll-to-message', message.quoted.id)" :title="message.quoted.text ? 'לחץ לקפוץ להודעה' : 'מדיה'">
           <strong>{{ message.quoted.sender }}</strong>

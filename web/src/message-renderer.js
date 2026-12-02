@@ -122,6 +122,16 @@ export function senderNumberLabel(message) {
 }
 
 /**
+ * Whether the "@number" suffix adds anything to the sender line. A sender
+ * without a saved name already renders as its number, so repeating it is noise.
+ */
+export function showsSenderNumber(message) {
+  const label = senderNumberLabel(message || {})
+  if (!label) return false
+  return String(message?.sender || '').replace(/[^\d]/g, '') !== label.slice(1)
+}
+
+/**
  * Whether a message is a call message.
  */
 export function isCallMessage(message) {

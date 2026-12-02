@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { ContactCache, contactName, normalizePhoneJid, looksLikeJid, whatsappName } from '../src/contact-cache.ts'
+import { ContactCache, contactName, normalizePhoneJid, looksLikeJid, whatsappName, isMaskedPhoneName } from '../src/contact-cache.ts'
 
 test('looksLikeJid distinguishes JIDs from real names that contain @', () => {
   assert.equal(looksLikeJid('123456789012345@s.whatsapp.net'), true)
@@ -437,4 +437,73 @@ test('signals a profile-photo change only when the image actually changed', () =
   // A direct new URL also counts as a change.
   cache.upsertContact({ id: jid, phoneNumber: jid, name: 'Alice', imgUrl: 'https://cdn/b.jpg' })
   assert.deepEqual(changed, [jid, jid])
+})
+
+// WhatsApp hands linked devices a *masked* phone number as the display name of
+// some accounts ("+972∙∙∙∙∙∙∙29"); it must never win over the real number we know.
+function plainCache(contacts: Map<string, any>, chats = new Map<string, any>()) {
+  return new ContactCache({
+    redis: {},
+    label: 'test',
+    contactCacheKey: 'contacts',
+    chatCacheKey: 'chats',
+    chatIndexKey: 'chat-index',
+    groupMetadataCacheKey: value => value,
+    groupMetadataCacheMs: 1000,
+    getSock: () => undefined,
+    getOwnId: () => '',
+    contacts,
+    lidToPhone: new Map(),
+    chats,
+    onChatEvent: () => {},
+    onChatMerge: () => {},
+    loadAvatar: async () => {},
+    persistChat: () => {},
+    trimChatCache: () => {},
+    removeChatStore: async () => {},
+    removeMessageStore: async () => {},
+    removeNonChat: () => {},
+    restoreMessages: async () => {}
+  })
+}
+
+test('isMaskedPhoneName recognises a masked number and nothing else', () => {
+  assert.equal(isMaskedPhoneName('+972∙∙∙∙∙∙∙29'), true)
+  assert.equal(isMaskedPhoneName('+972•••••••29'), true)
+  assert.equal(isMaskedPhoneName('972 50 •••• 29'), true)
+  assert.equal(isMaskedPhoneName('+972●●●29'), true)
+  assert.equal(isMaskedPhoneName('+972 50 584 70 29'), false)
+  assert.equal(isMaskedPhoneName('972584709929'), false)
+  assert.equal(isMaskedPhoneName('Saved Alice'), false)
+  assert.equal(isMaskedPhoneName('Alice ∙ Bob'), false)
+  assert.equal(isMaskedPhoneName('Mom ••••'), false)
+  assert.equal(isMaskedPhoneName(''), false)
+  assert.equal(isMaskedPhoneName(undefined), false)
+})
+
+test('name helpers skip a masked number and keep the real name', () => {
+  assert.equal(contactName({ name: '+972∙∙∙∙∙∙∙29', notify: 'Dana' }), 'Dana')
+  assert.equal(whatsappName({ verifiedName: '+972∙∙∙∙∙∙∙29', notify: 'Dana' }), 'Dana')
+  assert.equal(contactName({ name: 'Dana', notify: '+972∙∙∙∙∙∙∙29' }), 'Dana')
+  // Only masked values: no name at all, so the caller falls back to the number.
+  assert.equal(contactName({ name: '+972∙∙∙∙∙∙∙29' }), '')
+  assert.equal(whatsappName({ verifiedName: '+972∙∙∙∙∙∙∙29' }), '')
+})
+
+test('senderDisplayName falls back to the full number instead of a masked name', () => {
+  const phone = '972584709929@s.whatsapp.net'
+  const cache = plainCache(new Map([[phone, { id: phone, phoneNumber: phone, name: '+972∙∙∙∙∙∙∙29' }]]))
+  const groupKey = { remoteJid: '123@g.us', participant: phone }
+  assert.equal(cache.senderDisplayName(groupKey, '+972∙∙∙∙∙∙∙29'), '972584709929')
+  // A real address-book name still wins.
+  const named = plainCache(new Map([[phone, { id: phone, phoneNumber: phone, name: 'Dana' }]]))
+  assert.equal(named.senderDisplayName(groupKey, '+972∙∙∙∙∙∙∙29'), 'Dana')
+})
+
+test('enrichChat replaces a persisted masked name with the phone number', () => {
+  const jid = '972584709929@s.whatsapp.net'
+  const chat: any = { jid, name: '+972∙∙∙∙∙∙∙29', displayJid: jid, isGroup: false }
+  const cache = plainCache(new Map())
+  cache.enrichChat(chat, '+972∙∙∙∙∙∙∙29')
+  assert.equal(chat.name, '972584709929')
 })

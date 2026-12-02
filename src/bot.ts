@@ -29,7 +29,8 @@ import {
   displayPhone,
   contactName,
   whatsappName,
-  contactImage
+  contactImage,
+  isMaskedPhoneName
 } from './contact-cache.ts'
 import { buildContactVcard } from './contact-vcard.ts'
 import { ChatStore } from './chat-store.ts'
@@ -472,8 +473,9 @@ export class Bot {
       result.push({ jid: canonicalJid, name, phoneNumber, vcard })
     }
     for (const [jid, contact] of this.contacts) {
-      const name = contactName(contact)
       const phoneNumber = this.contactCache.phoneForJid(jid, contact)
+      // A masked display name ("+972∙∙∙∙∙∙∙29") must not hide the contact's number.
+      const name = contactName(contact) || displayPhone(phoneNumber)
       remember(jid, name, phoneNumber)
     }
     // Also add contacts from lidToPhone that have a chat but no contact entry
@@ -1148,6 +1150,7 @@ export class Bot {
         && directChat.name !== directChat.jid
         && directChat.name !== directChat.displayJid
         && !/^\+?\d+$/.test(directChat.name)
+        && !isMaskedPhoneName(directChat.name)
         ? directChat.name
         : ''
       const identifiers = new Set([mentionJid, participant.id, participant.lid, participant.phoneNumber, phoneNumber].filter(Boolean))
@@ -1161,7 +1164,7 @@ export class Bot {
         const key = message.key as any
         return [key?.participant, key?.participantAlt, key?.participantPn].some(value => value && identifiers.has(value))
       })?.sender
-      const usableHistoricalName = historicalName && !/^\+?\d+$/.test(historicalName) ? historicalName : ''
+      const usableHistoricalName = historicalName && !/^\+?\d+$/.test(historicalName) && !isMaskedPhoneName(historicalName) ? historicalName : ''
       const participantPhone = displayPhone(phoneNumber)
       const globalMessage = [...allMemoryMessages].reverse().find(message => {
         const key = message.key as any
@@ -1169,7 +1172,7 @@ export class Bot {
         return [key?.participant, key?.participantAlt, key?.participantPn].some(value => value && identifiers.has(value))
       })
       const globalName = globalMessage?.raw?.pushName || globalMessage?.sender || ''
-      const usableGlobalName = globalName && !/^\+?\d+$/.test(globalName) ? globalName : ''
+      const usableGlobalName = globalName && !/^\+?\d+$/.test(globalName) && !isMaskedPhoneName(globalName) ? globalName : ''
       const sharedName = sharedWhatsAppNames.get(phoneNumber) || sharedWhatsAppNames.get(mentionJid)
       const learnedWhatsAppName = whatsappName(savedContact)
         || whatsappName(participant)
@@ -1178,7 +1181,7 @@ export class Bot {
       if (learnedWhatsAppName) {
         for (const id of identifiers) sharedWhatsAppNames.set(id, learnedWhatsAppName)
       }
-      const name = savedContact?.name
+      const name = contactName(savedContact)
         || whatsappName(savedContact)
         || whatsappName(participant)
         || directChatName
@@ -1186,7 +1189,7 @@ export class Bot {
         || usableGlobalName
         || sharedName
         || 'Unknown participant'
-      if (name !== 'Unknown participant' && !/^\+?\d+$/.test(name)) {
+      if (name !== 'Unknown participant' && !/^\+?\d+$/.test(name) && !isMaskedPhoneName(name)) {
         for (const id of identifiers) sharedWhatsAppNames.set(id, name)
       }
       return { jid: mentionJid, name, phoneNumber, admin: participant.admin || undefined }
@@ -1995,7 +1998,7 @@ export class Bot {
     // codes) — prefer it over a bare phone number.
     const verifiedBusiness = String((msg as any).verifiedBizName || '')
     let sender = fromMe ? 'אני' : this.contactCache.senderDisplayName(msg.key, msg.pushName || jid)
-    if (!fromMe && (!sender || /^\+?[\d\- ]+$/.test(sender)) && verifiedBusiness) sender = verifiedBusiness
+    if (!fromMe && (!sender || /^\+?[\d\- ]+$/.test(sender)) && verifiedBusiness && !isMaskedPhoneName(verifiedBusiness)) sender = verifiedBusiness
 
     this.recordUiMessage({
       id: msg.key.id || `${Date.now()}`,

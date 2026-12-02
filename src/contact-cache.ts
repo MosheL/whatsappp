@@ -54,11 +54,33 @@ export function looksLikeJid(value?: string | null): boolean {
 }
 
 export function contactName(contact?: Partial<Contact>): string {
-  return contact?.name || whatsappName(contact)
+  const saved = String(contact?.name || '').trim()
+  return saved && !isMaskedPhoneName(saved) ? saved : whatsappName(contact)
 }
 
 export function whatsappName(contact?: Partial<Contact>): string {
-  return contact?.verifiedName || contact?.notify || contact?.username || ''
+  for (const candidate of [contact?.verifiedName, contact?.notify, contact?.username]) {
+    const value = String(candidate || '').trim()
+    if (value && !isMaskedPhoneName(value)) return value
+  }
+  return ''
+}
+
+/**
+ * WhatsApp hands linked devices a *masked* display name for some accounts
+ * instead of the real one — typically business/verified numbers, e.g.
+ * `+972∙∙∙∙∙∙∙29` (and `+972•••••••29`, `+972●●●…29` in other fonts).
+ *
+ * It is not a name a human chose: it is a phone number with its middle hidden.
+ * Rendering it hides the number we *do* have (the JID/participant phone), so
+ * treat it as "no name" and fall through to the real number.
+ */
+export function isMaskedPhoneName(value?: string | null): boolean {
+  const text = String(value || '').trim()
+  if (text.length < 3) return false
+  if (text.replace(/\D/g, '').length < 2) return false
+  // Only digits, a leading +, phone separators and mask glyphs may appear.
+  return /^[+\d\s\-().\u2022\u2219\u00b7\u25cf\u25aa\u2027\uff65\u2217\u204e\u2024\u2025\u2026\u22ef]+$/.test(text) && /[\u2022\u2219\u25cf\u25aa\u2027\uff65\u2217\u204e\u2024\u2025\u2026\u22ef]/.test(text)
 }
 
 export function contactImage(contact?: Partial<Contact>): string {
@@ -284,7 +306,7 @@ export class ContactCache {
       if (name) return name
     }
 
-    if (fallback && !fallback.includes('@lid') && !fallback.endsWith('@g.us')) return fallback
+    if (fallback && !fallback.includes('@lid') && !fallback.endsWith('@g.us') && !isMaskedPhoneName(fallback)) return fallback
 
     for (const jid of allCandidates) {
       const phone = displayPhone(this.phoneForJid(jid))
@@ -300,8 +322,8 @@ export class ContactCache {
     const { contacts, lidToPhone } = this.deps
     const contact = this.contactForJid(chat.jid)
     const phoneNumber = this.phoneForJid(chat.jid, contact)
-    const existingName = chat.name && !looksLikeJid(chat.name) ? chat.name : ''
-    const cleanFallback = fallbackName && !looksLikeJid(fallbackName) ? fallbackName : ''
+    const existingName = chat.name && !looksLikeJid(chat.name) && !isMaskedPhoneName(chat.name) ? chat.name : ''
+    const cleanFallback = fallbackName && !looksLikeJid(fallbackName) && !isMaskedPhoneName(fallbackName) ? fallbackName : ''
     chat.phoneNumber = phoneNumber
     chat.displayJid = phoneNumber ? displayPhone(phoneNumber) : chat.jid
     if (chat.isGroup) {

@@ -22,7 +22,9 @@ import {
   displayNameForJid,
   messageStatusTimestamp,
   messageReadBy,
-  messageStatusTitle
+  messageStatusTitle,
+  senderNumberLabel,
+  showsSenderNumber
 } from '../web/src/message-renderer.js'
 import { formatStatusTime } from '../web/src/helpers.js'
 
@@ -464,4 +466,16 @@ test('canTranscribe covers voice notes, audio and video only', () => {
   assert.equal(canTranscribe({ media: { kind: 'document' } }), false)
   assert.equal(canTranscribe({ type: 'conversation', text: 'hi' }), false)
   assert.equal(canTranscribe({ media: { kind: 'video' }, deleted: true }), false)
+})
+
+test('the sender number suffix is hidden when it is the whole sender label', () => {
+  const digits = '972584709929'
+  // No saved name: sender is the number itself (all the linked device knows).
+  assert.equal(showsSenderNumber({ sender: digits, senderNumber: digits }), false)
+  assert.equal(showsSenderNumber({ sender: `+${digits}`, senderNumber: digits }), false)
+  assert.equal(showsSenderNumber({ sender: 'Dana', senderNumber: digits }), true)
+  // LIDs carry no phone number, so there is no suffix to show.
+  assert.equal(showsSenderNumber({ sender: 'Dana', senderNumber: '13104096235587@lid' }), false)
+  assert.equal(showsSenderNumber({ sender: 'Dana' }), false)
+  assert.equal(senderNumberLabel({ senderNumber: digits }), '@972584709929')
 })

@@ -15,6 +15,7 @@ import {
   hasMediaPreview,
   mediaActionLabel,
   senderNumberLabel,
+  showsSenderNumber,
   isCallMessage,
   isContactMessage,
   contactDisplayName,
@@ -494,7 +495,7 @@ function senderName(message) {
                 <div v-if="isForwardedMessage(message)" class="search-popup-forwarded">הועברה</div>
                 <strong v-if="!message.fromMe" class="search-popup-sender">
                   {{ message.sender }}
-                  <small v-if="senderNumberLabel(message)">{{ senderNumberLabel(message) }}</small>
+                  <small v-if="showsSenderNumber(message)">{{ senderNumberLabel(message) }}</small>
                 </strong>
                 <div
                   v-if="isDownloadableMedia(message)"

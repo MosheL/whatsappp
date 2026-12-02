@@ -67,6 +67,7 @@ WhatsApp uses **LID** (Login ID) identifiers (`13104096235587@lid`) alongside ph
 - `rememberContact()` — stores contact under all its IDs, preserves names
 - `contactForJid()` — looks up by phone or LID, falls back to reverse LID lookup
 - `senderDisplayName()` — resolves sender name for messages (excludes `remoteJid` for groups)
+- `isMaskedPhoneName()` — rejects **masked numbers** (`+972∙∙∙∙∙∙∙29`, also `•`/`●`/`…` variants). WhatsApp sends these as `verifiedName`/`notify`/pushName for some business and hidden-number accounts: the number is a phone number with its middle hidden, not a name. It is therefore skipped by `contactName()`/`whatsappName()`, `senderDisplayName()`, `enrichChat()` and `chat-store` naming, so the real number we already know (the participant/chat JID) is shown instead of a redacted one
 - `processPresenceData()` — typing indicators in groups (shows contact name, not number)
 
 ### Messages

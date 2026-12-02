@@ -2,7 +2,7 @@ import type { UiChat, UiMessage, MessagePatch, ChatStoreDeps } from './types.ts'
 import type { proto } from '@whiskeysockets/baileys'
 import { isJidGroup } from '@whiskeysockets/baileys'
 import type { Chat } from '@whiskeysockets/baileys/lib/Types/Chat.js'
-import { shouldIgnoreUiJid, looksLikeJid } from './contact-cache.ts'
+import { shouldIgnoreUiJid, looksLikeJid, isMaskedPhoneName } from './contact-cache.ts'
 import { callTypeLabel, interactivePreviewLabel, isSupportedMessageType, albumPreviewLabel, normalizeTimestamp } from './message-processor.ts'
 import { messageStatusRank, mergeMessagePatch, reactionUserKey } from './message-utils.ts'
 
@@ -204,12 +204,14 @@ export class ChatStore {
       // and is what ends up cached in Redis). Only fall back to the contact when a
       // name is known; otherwise keep the existing stored name.
       const contactDisplayName = this.deps.resolveContactName?.(jid) || ''
+      // A masked number ("+972∙∙∙∙∙∙∙29") is not a name: keep the existing one.
+      const chatName = chatData.name && !looksLikeJid(chatData.name) && !isMaskedPhoneName(chatData.name) ? chatData.name : ''
       if (contactDisplayName) {
         chat.name = contactDisplayName
-      } else if (chatData.name && !looksLikeJid(chatData.name)) {
-        chat.name = chatData.name
+      } else if (chatName) {
+        chat.name = chatName
       }
-    } else if (chatData.name && !looksLikeJid(chatData.name)) {
+    } else if (chatData.name && !looksLikeJid(chatData.name) && !isMaskedPhoneName(chatData.name)) {
       chat.name = chatData.name
     }
     if (chatData.ephemeralSettings?.ephemeralExpType === 'permanent') chat.isMuted = true
