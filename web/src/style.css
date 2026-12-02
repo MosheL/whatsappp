@@ -177,10 +177,9 @@ button {
 }
 
 /* WhatsApp link state: shown on the bot line itself (dot + colour), actions in the small menu */
-.bot-state-dot { background: #16a34a; border-radius: 50%; flex: none; display: inline-block; height: 7px; width: 7px }
+/* Rendered only for a logged-out account (v-if), so it is always the "off" colour */
+.bot-state-dot { background: #c2413b; border-radius: 50%; flex: none; display: inline-block; height: 7px; width: 7px }
 .client-tabs button .bot-state-dot { margin-inline-end: 5px }
-.client-tabs button.state-pending .bot-state-dot, .menu-wa .state-pending .bot-state-dot { background: #d9930b }
-.client-tabs button.state-off .bot-state-dot, .menu-wa .state-off .bot-state-dot { background: #c2413b }
 .client-tabs button.state-off { color: #b42318 }
 .client-tabs button.state-pending { color: #a16207 }
 .client-select.state-off { border-color: #e4b4b0; color: #b42318 }

@@ -249,9 +249,9 @@ docker compose up    # Server + Redis + UI
 Linking happens only in the web UI — nothing is printed to the terminal.
 
 The **bot line** (the client tabs, or the client selector when there are three or
-more) carries the state: a green dot while connected, amber while waiting for a
-QR scan or reconnecting, and the label turns red when the account is logged out.
-There is no separate status row.
+more) carries the state: while connected it is plain — no marker at all; a red dot
+and a red label appear only when the account is logged out; amber text while a QR
+scan is pending or a reconnect is in flight. There is no separate status row.
 
 The rarely used account actions live in the small menu (the ⌄ next to the chat
 title), under the client names:

@@ -183,6 +183,11 @@ function botState(bot) {
 function botStateClass(bot) {
   return bot ? `state-${botState(bot).tone}` : ''
 }
+// The dot is a warning marker: shown only when the account is logged out, never
+// while connected (a permanent green dot is just noise on the bot line).
+function botShowsDot(bot) {
+  return botState(bot).tone === 'off'
+}
 // The <select> cannot render a dot, so the option text carries the state instead.
 function botOptionLabel(bot) {
   const tone = botState(bot).tone
@@ -2112,7 +2117,7 @@ onUnmounted(() => {
             :title="botState(bot).title"
             @click="selectedBot = bot.id"
           >
-            <i class="bot-state-dot" aria-hidden="true"></i>
+            <i v-if="botShowsDot(bot)" class="bot-state-dot" aria-hidden="true"></i>
             <span>{{ bot.label }}</span>
             <b
               v-if="bot.unreadSessionCount"
@@ -2175,7 +2180,7 @@ onUnmounted(() => {
           </label>
           <div v-if="currentBot" class="menu-wa">
             <div class="menu-wa-state" :class="`state-${connectionInfo.tone}`">
-              <i class="bot-state-dot" aria-hidden="true"></i>
+              <i v-if="connectionInfo.tone === 'off'" class="bot-state-dot" aria-hidden="true"></i>
               <span>{{ connectionInfo.text }}</span>
             </div>
             <span v-if="currentBot.connection === 'qr'" class="menu-wa-hint">טלפון ← WhatsApp ← מכשירים מקושרים ← קישור מכשיר</span>
