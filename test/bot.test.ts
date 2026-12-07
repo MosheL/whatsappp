@@ -1785,6 +1785,9 @@ function botHealth() {
     lastRedisError: '',
     lastRedisErrorAt: 0,
     sessionErrors: 0,
+    socketStalls: 0,
+    socketRecycles: 0,
+    lastStall: undefined as any,
     recentUndecryptable: [] as any[]
   }
 }
@@ -1989,4 +1992,102 @@ test('diagnostics degrades instead of throwing when Redis refuses the read', asy
   assert.match(report.authStore.error!, /NOAUTH/)
   assert.equal(report.redis, undefined)
   assert.equal(report.connection, 'disconnected')
+})
+
+// -------- Wedged socket recovery --------
+// query() resolves `undefined` when an IQ times out, so the failure surfaces as a
+// TypeError from inside Baileys, long after the connection looked healthy.
+
+function stallBot(overrides: Record<string, any> = {}) {
+  const ended: any[] = []
+  const bot: any = Object.assign(Object.create(Bot.prototype), {
+    label: 'test',
+    authKey: 'auth',
+    enabled: true,
+    connection: 'open',
+    reconnectAttempts: 4,
+    health: botHealth(),
+    lastSocketRecycleAt: 0,
+    socketRecycling: false,
+    sock: {
+      sendMessage: async () => ({ key: { id: 'sent' } }),
+      end: async (error: any) => { ended.push(error) }
+    },
+    ...overrides
+  })
+  return { bot, ended }
+}
+
+test('a timed-out IQ recycles the wedged socket instead of waiting for a restart', async () => {
+  const { bot, ended } = stallBot()
+
+  const recognised = await Bot.prototype.noteSocketStall.call(bot, 'sendMessage',
+    new TypeError("Cannot destructure property 'content' of '(intermediate value)' as it is undefined."))
+
+  assert.equal(recognised, true)
+  assert.equal(bot.health.socketStalls, 1)
+  assert.equal(bot.health.socketRecycles, 1)
+  assert.equal(bot.health.lastStall.operation, 'sendMessage')
+  assert.match(bot.health.lastStall.reason, /content/)
+  assert.equal(ended.length, 1, 'the socket is closed so the close handler reconnects')
+  assert.match(String(ended[0]?.message), /socket stalled/)
+  // Credentials are the one thing known to be healthy - a recover must not purge them.
+  assert.equal(bot.enabled, true)
+  assert.equal(bot.reconnectAttempts, 0, 'recovery starts the backoff from the bottom')
+})
+
+test('a decryption failure is not a stall: no reconnect, no counter', async () => {
+  const { bot, ended } = stallBot()
+  const recognised = await Bot.prototype.noteSocketStall.call(bot, 'sendMessage', new Error('No session found to decrypt message'))
+  assert.equal(recognised, false)
+  assert.equal(bot.health.socketStalls, 0)
+  assert.equal(ended.length, 0, 'reconnecting cannot fix a missing key and would lose the queue')
+})
+
+test('recycling is rate-limited so a dead network does not rebuild the socket in a loop', async () => {
+  const { bot, ended } = stallBot()
+  const stall = () => new TypeError("Cannot destructure property 'content' of '(intermediate value)' as it is undefined.")
+
+  await Bot.prototype.noteSocketStall.call(bot, 'sendMessage', stall())
+  await Bot.prototype.noteSocketStall.call(bot, 'readMessages', stall())
+  await Bot.prototype.noteSocketStall.call(bot, 'chatModify', stall())
+
+  assert.equal(bot.health.socketStalls, 3, 'every failure is counted')
+  assert.equal(ended.length, 1, 'but only one reconnect is started inside the cooldown')
+})
+
+test('an unlinked or disconnected bot is never recycled by a stall', async () => {
+  const { bot, ended } = stallBot({ enabled: false })
+  const stall = new Error('Timed Out')
+  await Bot.prototype.noteSocketStall.call(bot, 'sendMessage', stall)
+  assert.equal(bot.health.socketStalls, 1)
+  assert.equal(ended.length, 0, 'the UI asked for it to stay down')
+
+  const bare = stallBot({ sock: undefined })
+  await Bot.prototype.noteSocketStall.call(bare.bot, 'sendMessage', stall)
+  assert.equal(bare.ended.length, 0)
+})
+
+test('guardSocketMethod rethrows and reports, leaving the healthy path untouched', async () => {
+  const { bot } = stallBot()
+  const sock: any = {
+    sendMessage: async (jid: string, content: any) => {
+      if (content === 'stall') throw new TypeError("Cannot destructure property 'content' of '(intermediate value)' as it is undefined.")
+      if (content === 'boom') throw new Error('No session found to decrypt message')
+      return { jid }
+    }
+  }
+  bot.noteSocketStall = (operation: string, error: any) => Bot.prototype.noteSocketStall.call(bot, operation, error)
+
+  Bot.prototype.guardSocketMethod.call(bot, sock, 'sendMessage')
+  Bot.prototype.guardSocketMethod.call(bot, sock, 'sendMessage') // idempotent
+
+  assert.deepEqual(await sock.sendMessage('chat', 'ok'), { jid: 'chat' })
+
+  await assert.rejects(() => sock.sendMessage('chat', 'stall'), /Cannot destructure property/)
+  assert.equal(bot.health.socketRecycles, 1)
+  assert.equal(bot.health.socketStalls, 1)
+
+  await assert.rejects(() => sock.sendMessage('chat', 'boom'), /No session found to decrypt/)
+  assert.equal(bot.health.socketStalls, 1, 'only the transport failure is counted')
 })

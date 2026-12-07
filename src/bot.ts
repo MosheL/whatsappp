@@ -65,6 +65,7 @@ import { MessageStore } from './message-store.ts'
 import { mergeMessagePatch, messageStatusRank, isMessageEditable } from './message-utils.ts'
 import { prepareAudioUpload } from './audio-convert.ts'
 import { authStoreWarnings, classifyAuthFields, describeWarnings, parseRedisInfo, readRedisMemory, type AuthStoreSummary, type RedisMemory } from './redis-health.ts'
+import { stalledSocketReason } from './socket-health.ts'
 
 const redisOptions = {
   host: process.env.REDIS_HOST ?? '127.0.0.1',
@@ -83,6 +84,13 @@ const MEDIA_CACHE_TTL_SECONDS = Number(process.env.UI_MEDIA_CACHE_TTL_SECONDS ||
 const CHAT_LIMIT = 500
 const syncFullHistory = process.env.SYNC_FULL_HISTORY !== 'false'
 const WA_QUERY_TIMEOUT_MS = Number(process.env.WA_QUERY_TIMEOUT_MS || 180000)
+/**
+ * How long one IQ may stay unanswered before Baileys gives up on it. On timeout the
+ * library resolves `undefined` instead of rejecting (see socket-health.ts), so a
+ * large value does not buy patience - it buys minutes of a wedged socket, and then a
+ * TypeError at a random call site. A healthy round trip is a few hundred ms.
+ */
+const WA_DEFAULT_QUERY_TIMEOUT_MS = Number(process.env.WA_DEFAULT_QUERY_TIMEOUT_MS || 60 * 1000)
 const CHAT_SETTINGS_RESYNC_INTERVAL_MS = Number(process.env.UI_CHAT_SETTINGS_RESYNC_INTERVAL_MS || 24 * 60 * 60 * 1000)
 const HISTORY_SYNC_WAIT_MS = Number(process.env.UI_HISTORY_SYNC_WAIT_MS || 120000)
 const HISTORY_SYNC_INITIAL_WAIT_MS = Number(process.env.UI_HISTORY_SYNC_INITIAL_WAIT_MS || 10000)
@@ -112,6 +120,8 @@ const RECONNECT_ESCALATED_DELAY_MS = Number(process.env.WA_RECONNECT_ESCALATED_D
 // the stored history, so the purge waits for a streak (see the socket close handler).
 const SESSION_ERROR_LIMIT = Number(process.env.WA_SESSION_ERROR_LIMIT || 3)
 const SESSION_ERROR_WINDOW_MS = Number(process.env.WA_SESSION_ERROR_WINDOW_MS || 10 * 60 * 1000)
+/** Do not rebuild the socket in a tight loop if the network keeps swallowing queries. */
+const SOCKET_RECYCLE_COOLDOWN_MS = Number(process.env.WA_SOCKET_RECYCLE_COOLDOWN_MS || 60 * 1000)
 /** Default on startup: open a socket even before the UI is opened (legacy behaviour). */
 const AUTO_CONNECT = process.env.WA_AUTO_CONNECT !== 'false'
 /** Cap on the "unlink this device" request, so a stalled socket cannot hang the HTTP call. */
@@ -327,6 +337,11 @@ export class Bot {
     lastRedisErrorAt: 0,
     /** Session-error closes that did not (yet) escalate to a purge. */
     sessionErrors: 0,
+    /** Outbound calls that failed because a query went unanswered (wedged socket). */
+    socketStalls: 0,
+    /** Sockets recycled by us in response, instead of waiting for a restart. */
+    socketRecycles: 0,
+    lastStall: undefined as undefined | { at: number, operation: string, reason: string },
     /** `delivery` times of the last few undecryptable envelopes, newest first. */
     recentUndecryptable: [] as Array<{ at: number, jid: string, id?: string, from?: string, reason: string }>
   }
@@ -2684,6 +2699,71 @@ export class Bot {
     return AUTO_CONNECT
   }
 
+  /**
+   * Wrap one Baileys method so a stalled socket is recognised at the seam we call,
+   * not as `Cannot destructure property ...` three frames deep in a route handler.
+   * The error is always re-thrown: this only observes and repairs.
+   */
+  private guardSocketMethod(sock: any, method: string) {
+    const original = sock?.[method]
+    if (typeof original !== 'function' || original.__guarded) return
+    const bot = this
+    const guarded = async function (this: any, ...args: any[]) {
+      try {
+        return await original.apply(this, args)
+      } catch (error: any) {
+        bot.noteSocketStall(method, error)
+        throw error
+      }
+    }
+    guarded.__guarded = true
+    sock[method] = guarded
+  }
+
+  /**
+   * Count a query that went unanswered and, if the socket has not just been recycled,
+   * drop it so the close handler reconnects. Credentials are *not* touched: they are the
+   * one thing we know to be fine, and a reconnect restores the sessions they prove.
+   */
+  noteSocketStall(operation: string, error: any) {
+    const reason = stalledSocketReason(error)
+    if (!reason) return false
+    this.health.socketStalls += 1
+    this.health.lastStall = { at: Date.now(), operation, reason }
+    console.warn(`${this.label}: WhatsApp stopped answering (${operation}) - recycling the socket`, {
+      reason,
+      sinceLastRecycle: this.lastSocketRecycleAt ? Date.now() - this.lastSocketRecycleAt : undefined,
+      queryTimeoutMs: WA_DEFAULT_QUERY_TIMEOUT_MS,
+      stalls: this.health.socketStalls
+    })
+    this.recycleStalledSocket(`${operation}: ${reason}`)
+    return true
+  }
+
+  private lastSocketRecycleAt = 0
+  private socketRecycling = false
+
+  /** Close the wedged socket; the regular close handler reconnects with fresh state. */
+  async recycleStalledSocket(reason: string) {
+    if (this.socketRecycling || !this.enabled || !this.sock) return false
+    if (Date.now() - this.lastSocketRecycleAt < SOCKET_RECYCLE_COOLDOWN_MS) return false
+    this.socketRecycling = true
+    this.lastSocketRecycleAt = Date.now()
+    this.health.socketRecycles += 1
+    const sock = this.sock
+    // Start the backoff from the bottom: this is a recovery, not a failure streak.
+    this.reconnectAttempts = 0
+    try {
+      await sock.end(new Error(`socket stalled: ${reason}`))
+      return true
+    } catch (error: any) {
+      console.error(`${this.label}: failed recycling the stalled socket`, error?.message || error)
+      return false
+    } finally {
+      this.socketRecycling = false
+    }
+  }
+
   /** Single-flight: two sockets sharing one auth state race the Signal session store. */
   async startSock() {
     if (!this.enabled) {
@@ -2711,7 +2791,7 @@ export class Bot {
     const sock = makeWASocket({
       version,
       auth: this.state,
-      defaultQueryTimeoutMs: WA_QUERY_TIMEOUT_MS,
+      defaultQueryTimeoutMs: WA_DEFAULT_QUERY_TIMEOUT_MS,
       shouldIgnoreJid: jid => shouldIgnoreChatJid(jid),
       shouldSyncHistoryMessage: () => true,
       syncFullHistory
@@ -2720,6 +2800,11 @@ export class Bot {
     this.sock = sock
     this.chatStoreSocket.current = sock
     this.id = sock.user?.id || this.id
+    // Everything we send, read or archive goes through one of these; instrumenting
+    // them here beats wrapping 30 call sites later.
+    for (const method of ['sendMessage', 'readMessages', 'chatModify', 'groupMetadata']) {
+      this.guardSocketMethod(sock, method)
+    }
 
     sock.ev.on('connection.update', async ({ qr, connection, lastDisconnect }) => {
       if (qr) {

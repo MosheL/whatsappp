@@ -293,6 +293,8 @@ disconnect survives a restart. On a fresh account the server follows
 | `WA_RECONNECT_BASE_DELAY_MS` | `5s` | First reconnect delay; doubles per failed attempt |
 | `WA_RECONNECT_MAX_DELAY_MS` | `5min` | Reconnect delay ceiling |
 | `WA_AUTO_CONNECT` | `true` | Open a WhatsApp socket at startup. `false` = stay disconnected until **התחבר** is pressed (the UI choice in Redis wins over this) |
+| `WA_DEFAULT_QUERY_TIMEOUT_MS` | `60s` | How long one IQ may stay unanswered before the socket counts as wedged. Replies take ~100-300ms; keep `WA_QUERY_TIMEOUT_MS` (the history-sync budget) separate |
+| `WA_SOCKET_RECYCLE_COOLDOWN_MS` | `60s` | Minimum gap between automatic socket recycles |
 | `WA_SESSION_ERROR_LIMIT` | `3` | Repeated session errors that authorise discarding the stored session (a genuine break fails again within seconds; a transient one does not) |
 | `WA_SESSION_ERROR_WINDOW_MS` | `10min` | Window those errors are counted in |
 | `WA_LOGOUT_TIMEOUT_MS` | `5s` | Cap on the "unlink this device" request made by **בטל קישור**, so a stalled socket cannot hang the API call |
@@ -479,10 +481,24 @@ curl -s -b "wa_ui_session=<token>" http://localhost:3000/api/diagnostics | jq '.
 | `redis.policy` = `allkeys-lru` / `volatile-*` | **Redis is allowed to delete the account's Signal state on its own.** Set `maxmemory-policy noeviction`: this state cannot be rebuilt, only re-paired by scanning a QR again. |
 | `redis.pressure` near 1 | Redis is full, so writes fail (`noeviction`) or keys get evicted. Media is cached in the same Redis - lower `UI_MEDIA_CACHE_TTL_SECONDS`, or give Redis more `maxmemory`. |
 | `health.accountPurges: 1`, `lastPurgeReason` set | The stored session **and all cached history** were discarded once. Now logged loudly (`PURGING the WhatsApp session`). |
+| `health.socketStalls > 0`, `lastStall` set | The socket was open but stopped answering IQs. Baileys resolves such a query as `undefined`, so the failure surfaced as a `TypeError` (`Cannot destructure property 'content' of '(intermediate value)' as it is undefined`) from inside `sendMessage`/`readMessages`. The bot now recycles the socket itself instead of waiting for a restart: `socketRecycles` counts that. |
 
 `warnings` states the same conclusions in words, so the report is readable without
 this table. The server logs the audit once at startup, then only on change-worthy
 events: `grep -E "PURGING|session error|redis error|undecryptable message|Signal state in Redis"`.
+
+`Cannot destructure property 'content' of '(intermediate value)' as it is undefined`
+deserves its own note, because it looks like an application bug and is not. It is
+Baileys' `waitForMessage()` swallowing a query timeout (`return undefined` instead of
+throwing), destructured by the library's own privacy-settings fetch - which runs before
+`sendMessage` *and* `readMessages`. So it means **an IQ went unanswered for
+`WA_DEFAULT_QUERY_TIMEOUT_MS`**, it can arrive from any call site, and the socket stays
+nominally "open" while every outbound action fails. The bot watches the outbound seams
+(`sendMessage`, `readMessages`, `chatModify`, `groupMetadata`), counts these as
+`health.socketStalls`, and closes the socket so the normal reconnect path restores it
+within seconds - no restart, and deliberately **no** purge, since the credentials are
+not what broke. Decryption failures are excluded from this: they are not a dead socket
+and reconnecting would only lose the retry.
 
 A purge is deliberate, never casual: a `401` (WhatsApp says the device was unlinked)
 purges at once, while a broken-session `5xx` must repeat `WA_SESSION_ERROR_LIMIT`
