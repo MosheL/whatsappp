@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { proto } from '@whiskeysockets/baileys'
+import sharp from 'sharp'
 import { Bot, linkPreviewUrlFromText } from '../src/bot.ts'
 import { MESSAGE_EDIT_WINDOW_MS } from '../src/message-utils.ts'
 import { messageLocation } from '../src/message-processor.ts'
@@ -594,6 +595,7 @@ test('resolves actual mentions with server names without replacing emails', () =
     deletedMessagePatch: () => undefined,
     editedMessagePatch: () => undefined,
     secretEncryptedMessagePatch: () => undefined,
+    hdChildPatch: () => undefined,
     recordUiMessage: (message: any) => recorded.push(message),
     quotedFromIncomingMessage: () => undefined
   }
@@ -684,6 +686,7 @@ test('extracts location data when recording a locationMessage via recordBaileysM
     deletedMessagePatch: () => undefined,
     editedMessagePatch: () => undefined,
     secretEncryptedMessagePatch: () => undefined,
+    hdChildPatch: () => undefined,
     recordUiMessage: (message: any) => recorded.push(message),
     quotedFromIncomingMessage: () => undefined
   }
@@ -750,6 +753,7 @@ test('records a liveLocationMessage with comment and URL', () => {
     deletedMessagePatch: () => undefined,
     editedMessagePatch: () => undefined,
     secretEncryptedMessagePatch: () => undefined,
+    hdChildPatch: () => undefined,
     recordUiMessage: (message: any) => recorded.push(message),
     quotedFromIncomingMessage: () => undefined
   }
@@ -807,6 +811,7 @@ test('does not extract location for non-location messages', () => {
     deletedMessagePatch: () => undefined,
     editedMessagePatch: () => undefined,
     secretEncryptedMessagePatch: () => undefined,
+    hdChildPatch: () => undefined,
     recordUiMessage: (message: any) => recorded.push(message),
     quotedFromIncomingMessage: () => undefined
   }
@@ -1808,10 +1813,12 @@ function ingestBot(recorded: any[], getStoredMessage: (jid: string, id: string) 
     },
     viewedOnce: undefined,
     viewOnceRequested: false,
+    messages: new Map(),
     reactionMessagePatch: () => undefined,
     deletedMessagePatch: () => undefined,
     editedMessagePatch: () => undefined,
     secretEncryptedMessagePatch: () => undefined,
+    hdChildPatch: Bot.prototype.hdChildPatch,
     messageStore: { getStoredMessage },
     recordUiMessage: (message: any) => recorded.push(message),
     quotedFromIncomingMessage: () => undefined
@@ -2090,4 +2097,242 @@ test('guardSocketMethod rethrows and reports, leaving the healthy path untouched
 
   await assert.rejects(() => sock.sendMessage('chat', 'boom'), /No session found to decrypt/)
   assert.equal(bot.health.socketStalls, 1, 'only the transport failure is counted')
+})
+
+test('records media delivered inside an associatedChildMessage instead of an unsupported stub', () => {
+  // Album items and the HD copy of a photo arrive wrapped as a child message.
+  const recorded: any[] = []
+  Bot.prototype.recordBaileysMessage.call(ingestBot(recorded), {
+    key: { id: 'hd-image-1', remoteJid: '5511996392685@s.whatsapp.net' },
+    message: {
+      messageContextInfo: { messageAssociation: { associationType: 'HD_IMAGE_DUAL_UPLOAD', parentMessageKey: { id: 'sd-image-1' } } },
+      associatedChildMessage: {
+        message: { imageMessage: { caption: 'התמונה שלי', mimetype: 'image/jpeg', fileLength: 1024 } }
+      }
+    },
+    messageTimestamp: 1700000003
+  })
+
+  assert.equal(recorded.length, 1)
+  assert.equal(recorded[0].type, 'imageMessage')
+  assert.equal(recorded[0].text, 'התמונה שלי')
+  assert.equal(recorded[0].media?.kind, 'image')
+})
+
+test('applies an edit delivered inside an associatedChildMessage to the original message', () => {
+  const jid = '5511996392685@s.whatsapp.net'
+  const patched: { jid: string, id: string, patch: any }[] = []
+  const fakeBot: any = {
+    label: 'test',
+    contactCache: {
+      isOwnMessage: () => false,
+      messageRemoteJid: () => jid,
+      keyRemoteJid: (key: any) => key.remoteJid,
+      canonicalJid: (value: string) => value
+    },
+    reactionMessagePatch: () => undefined,
+    deletedMessagePatch: () => undefined,
+    editedMessagePatch: Bot.prototype.editedMessagePatch,
+    secretEncryptedMessagePatch: () => undefined,
+    hdChildPatch: () => undefined,
+    updateStoredMessage: (targetJid: string, id: string, patch: any) => patched.push({ jid: targetJid, id, patch }),
+    recordUiMessage: (message: any) => assert.fail(`an edit must patch, not add a bubble: ${JSON.stringify(message)}`)
+  }
+
+  Bot.prototype.recordBaileysMessage.call(fakeBot, {
+    key: { id: 'edit-wrapper-1', remoteJid: jid },
+    message: {
+      associatedChildMessage: {
+        message: {
+          protocolMessage: {
+            type: 14,
+            key: { id: 'original-1', remoteJid: jid },
+            editedMessage: { conversation: 'הטקסט המעודכן' }
+          }
+        }
+      }
+    },
+    messageTimestamp: 1700000004
+  })
+
+  assert.equal(patched.length, 1, 'the wrapper reached the edit path')
+  assert.equal(patched[0].id, 'original-1')
+  assert.equal(patched[0].patch.text, 'הטקסט המעודכן')
+  assert.equal(patched[0].patch.edited, true)
+})
+
+test('a HD copy of a photo upgrades the stored parent instead of adding a second bubble', () => {
+  const jid = '5511996392685@s.whatsapp.net'
+  const patches: { jid: string, id: string, patch: any }[] = []
+  const parent: any = { id: 'sd-1', jid, type: 'imageMessage', text: 'תמונה', media: { kind: 'image', mimetype: 'image/jpeg' } }
+  const fakeBot: any = {
+    label: 'test',
+    contactCache: {
+      isOwnMessage: () => false,
+      messageRemoteJid: () => jid,
+      keyRemoteJid: (key: any) => key.remoteJid,
+      canonicalJid: (value: string) => value
+    },
+    messages: new Map([[jid, [parent]]]),
+    reactionMessagePatch: () => undefined,
+    deletedMessagePatch: () => undefined,
+    editedMessagePatch: () => undefined,
+    secretEncryptedMessagePatch: () => undefined,
+    hdChildPatch: Bot.prototype.hdChildPatch,
+    updateStoredMessage: (targetJid: string, id: string, patch: any) => patches.push({ jid: targetJid, id, patch }),
+    recordUiMessage: () => assert.fail('the HD copy must not become a message of its own')
+  }
+
+  Bot.prototype.recordBaileysMessage.call(fakeBot, {
+    key: { id: 'hd-1', remoteJid: jid },
+    message: {
+      messageContextInfo: { messageAssociation: { associationType: 10, parentMessageKey: { id: 'sd-1', remoteJid: jid } } },
+      associatedChildMessage: { message: { imageMessage: { caption: 'תמונה', mimetype: 'image/jpeg', directPath: '/v/t62.7118-24/hd.enc' } } }
+    },
+    messageTimestamp: 1700000005
+  })
+
+  assert.equal(patches.length, 1, 'the parent is patched, not duplicated')
+  assert.equal(patches[0].id, 'sd-1')
+  assert.equal(patches[0].patch.media.kind, 'image')
+  // The raw payload is what the media downloader reads, so it must be the HD copy.
+  assert.equal(patches[0].patch.raw.message.associatedChildMessage.message.imageMessage.directPath, '/v/t62.7118-24/hd.enc')
+})
+
+test('a HD copy whose parent is not stored is kept as its own message', () => {
+  const recorded: any[] = []
+  Bot.prototype.recordBaileysMessage.call(ingestBot(recorded), {
+    key: { id: 'hd-2', remoteJid: '5511996392685@s.whatsapp.net' },
+    message: {
+      messageContextInfo: { messageAssociation: { associationType: 'HD_VIDEO_DUAL_UPLOAD', parentMessageKey: { id: 'sd-missing' } } },
+      associatedChildMessage: { message: { videoMessage: { caption: 'וידאו', mimetype: 'video/mp4' } } }
+    },
+    messageTimestamp: 1700000006
+  })
+
+  assert.equal(recorded.length, 1, 'never drop the only copy we have')
+  assert.equal(recorded[0].type, 'videoMessage')
+  assert.equal(recorded[0].media?.kind, 'video')
+})
+
+test('album items stay separate messages even though they use the same child wrapper', () => {
+  const recorded: any[] = []
+  Bot.prototype.recordBaileysMessage.call(ingestBot(recorded), {
+    key: { id: 'album-item-1', remoteJid: '5511996392685@s.whatsapp.net' },
+    message: {
+      messageContextInfo: { messageAssociation: { associationType: 'MEDIA_ALBUM', parentMessageKey: { id: 'album-1' } } },
+      associatedChildMessage: { message: { imageMessage: { caption: 'פריט באלבום', mimetype: 'image/jpeg' } } }
+    },
+    messageTimestamp: 1700000007
+  })
+
+  assert.equal(recorded.length, 1)
+  assert.equal(recorded[0].media?.kind, 'image')
+  assert.equal(recorded[0].text, 'פריט באלבום')
+})
+
+// -------- Group name / photo --------
+
+function groupEditBot(overrides: Record<string, any> = {}) {
+  const subjects: { jid: string, subject: string }[] = []
+  const deletedKeys: string[] = []
+  const events: any[] = []
+  const fakeBot: any = {
+    label: 'test',
+    authKey: 'auth',
+    sock: {
+      groupUpdateSubject: async () => {},
+      groupUpdateDescription: async () => {},
+      updateProfilePicture: async () => {}
+    },
+    contactCache: {
+      resolveOutgoingJid: (jid: string) => jid,
+      canonicalJid: (jid: string) => jid,
+      upsertGroupMetadata: (jid: string, meta: any) => subjects.push({ jid, subject: meta.subject })
+    },
+    redis: { del: async (key: string) => { deletedKeys.push(key); return 1 } },
+    groupMetadataCacheKey: (jid: string) => `ui:auth:group-metadata-fetched:${jid}`,
+    chats: new Map(),
+    avatarFailures: new Map(),
+    cacheAvatarVariants: async () => {},
+    persistChat: () => {},
+    events: { emit: (_name: string, payload: any) => events.push(payload) },
+    ...overrides
+  }
+  return { fakeBot, subjects, deletedKeys, events }
+}
+
+test('a group rename is applied to the chat immediately and the metadata cache is dropped', async () => {
+  const { fakeBot, subjects, deletedKeys } = groupEditBot()
+
+  await Bot.prototype.groupUpdate.call(fakeBot, 'group@g.us', 'שם חדש')
+
+  assert.deepEqual(subjects, [{ jid: 'group@g.us', subject: 'שם חדש' }], 'the chat list shows the new name now, not after the app-state echo')
+  assert.deepEqual(deletedKeys, ['ui:auth:group-metadata-fetched:group@g.us'], 'a throttled metadata refresh cannot bring the old subject back')
+})
+
+test('a group rename by a non-admin reports what the user can do about it', async () => {
+  const { fakeBot, subjects } = groupEditBot({
+    sock: {
+      groupUpdateSubject: async () => {
+        const err: any = new Error('not-authorized')
+        err.output = { statusCode: 403 }
+        throw err
+      }
+    }
+  })
+
+  await assert.rejects(() => Bot.prototype.groupUpdate.call(fakeBot, 'group@g.us', 'שם חדש'), /רק מנהלי הקבוצה/)
+  assert.deepEqual(subjects, [], 'a rejected rename must not be applied locally')
+})
+
+test('setting a group photo sends a square JPEG and serves the same image as the avatar right away', async () => {
+  const chat: any = { jid: 'group@g.us', isGroup: true, avatarVersion: 1 }
+  let sent: Buffer | undefined
+  let cached: Buffer | undefined
+  const { fakeBot, events } = groupEditBot({
+    sock: {
+      updateProfilePicture: async (_jid: string, photo: Buffer) => { sent = photo }
+    },
+    cacheAvatarVariants: async (_jid: string, original: Buffer) => { cached = original },
+    chats: new Map([['group@g.us', chat]])
+  })
+
+  const source = await sharp({ create: { width: 20, height: 10, channels: 3, background: '#336699' } }).png().toBuffer()
+  await Bot.prototype.setGroupPhoto.call(fakeBot, 'group@g.us', source)
+
+  const meta = await sharp(sent!).metadata()
+  assert.equal(meta.format, 'jpeg')
+  assert.equal(meta.width, 640)
+  assert.equal(meta.height, 640, 'WhatsApp group photos must be square')
+  assert.ok(meta.width === meta.height)
+  assert.equal(cached, sent, 'the uploaded photo is cached as the avatar, not the stale one from WhatsApp')
+  assert.ok(chat.avatarVersion > 1, 'the avatar URL changes so browsers refetch it')
+  const event = events.find(item => item.type === 'chat')
+  assert.equal(event?.chat?.jid, 'group@g.us')
+})
+
+test('a photo change by a non-admin reports the missing permission', async () => {
+  const { fakeBot } = groupEditBot({
+    sock: {
+      updateProfilePicture: async () => {
+        const err: any = new Error('forbidden')
+        err.output = { statusCode: 403 }
+        throw err
+      }
+    }
+  })
+
+  const source = await sharp({ create: { width: 10, height: 10, channels: 3, background: '#fff' } }).png().toBuffer()
+  await assert.rejects(() => Bot.prototype.setGroupPhoto.call(fakeBot, 'group@g.us', source), /רק מנהלי הקבוצה/)
+})
+
+test('an unreadable upload is rejected before anything is sent to WhatsApp', async () => {
+  let called = false
+  const { fakeBot } = groupEditBot({
+    sock: { updateProfilePicture: async () => { called = true } }
+  })
+
+  await assert.rejects(() => Bot.prototype.setGroupPhoto.call(fakeBot, 'group@g.us', Buffer.from('not an image')), /לא ניתן לקרוא את התמונה/)
+  assert.equal(called, false)
 })

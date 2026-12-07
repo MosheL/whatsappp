@@ -183,6 +183,11 @@ The thread renders a prominent, click-to-copy code chip above the message body. 
 #### Unsupported messages
 Message types the UI has no dedicated renderer for (e.g. `orderMessage`, `productMessage`, `groupInviteMessage`, `eventMessage`) are shown as a styled **"הודעה לא נתמכת"** placeholder instead of a blank bubble or a raw type string. Detection lives in `web/src/message-renderer.js → isUnsupportedMessage()`: a message is unsupported only when it has no renderable content (no text, media, contact, `interactiveData`, call, view-once, link preview, location, or OTP code) **and** its `type` is outside the supported set. Deleted messages are never flagged (they keep their own placeholder). The server-side chat-list previews (`bot.ts` and `chat-store.ts → updateChatFromEditedMessage()`) likewise fall back to `"הודעה לא נתמכת"` for these messages instead of leaking the raw protobuf type.
 
+#### Wrapped content (`associatedChildMessage`, ephemeral, view-once)
+Several WhatsApp payloads nest the real content one level down. `message-processor.ts → getMessageContent()` peels `ephemeralMessage`, `viewOnceMessage`, `viewOnceMessageV2`, `viewOnceMessageV2Extension`, `documentWithCaptionMessage` and `associatedChildMessage` before parsing, so the inner text/media is what gets rendered. `associatedChildMessage` is the wrapper WhatsApp uses for album items, the HD copy of a photo/video (paired media), motion-photo clips and edits of those — without peeling it the message carries no text/media and would land in the unsupported placeholder.
+
+HD media arrives as two messages: the standard copy, then the HD copy linked to it by `messageContextInfo.messageAssociation` (`HD_*_DUAL_UPLOAD` + `parentMessageKey`). `bot.ts → hdChildPatch()` treats that copy as an upgrade of the stored parent — the parent keeps its single bubble and its `raw` payload is replaced with the HD copy, which is what the media downloader reads. Album items and motion-photo clips share the wrapper but have no HD association, so they stay separate messages.
+
 #### Transcription (audio & video)
 Audio and video messages expose a **תמלול** button in the UI. It calls
 `POST /api/transcribe` → `bot.transcribeMessage()`, which downloads the media
@@ -212,6 +217,27 @@ detects this and stores `UiChat.readOnly = true` (refreshed on group metadata,
   the button), since sending would fail.
 - The composer `<textarea>`, attach/contact/emoji buttons and send button are
   disabled client-side, with a hint that only admins can post.
+
+#### Group name & photo
+Both are edited from the chat-info window (`web/src/ChatInfoPopup.vue`): the pencil
+next to the name and the 📷 button on the avatar.
+
+- **Rename** → `POST /api/group-update` → `bot.groupUpdate()` → `sock.groupUpdateSubject()`.
+  WhatsApp echoes a rename as an app-state patch that can land seconds later, while
+  the throttled group-metadata cache (`ui:{authKey}:group-metadata-fetched:{jid}`, 10
+  min) keeps the old subject — so the chat list used to keep showing the old name
+  after a successful rename. `groupUpdate()` now applies the new subject to the
+  chat immediately (`contactCache.upsertGroupMetadata()`, which persists and emits
+  a chat event) and deletes the cache key, so the next refresh cannot resurrect it.
+- **Photo** → `POST /api/group-photo` (multipart) → `bot.setGroupPhoto()`: the image
+  is rotated/resized server-side (`sharp`) to a 640×640 JPEG, which `updateProfilePicture()`
+  needs, then the same bytes are cached as the group's avatar variants (96px webp +
+  large webp) and `avatarVersion` is bumped. The profile-picture IQ keeps returning
+  the *old* URL for a while after the change, so caching the upload is what makes
+  the new photo show up immediately (chat list and popup both).
+- Permission failures come back as English Boom errors (`403 not-authorized`), so
+  `bot.ts → groupEditError()` translates them into what the user can do:
+  `רק מנהלי הקבוצה יכולים לשנות את שם הקבוצה` / `… את תמונת הקבוצה`.
 
 ### Chats
 - `chat-store.ts` manages chat metadata in Redis
@@ -326,6 +352,8 @@ disconnect survives a restart. On a fresh account the server follows
 | POST | `/api/send-file` | Send file/image |
 | POST | `/api/transcribe` | Transcribe an audio/video message `{ bot, jid, id, url?, model?, force? }` |
 | POST | `/api/edit-message` | Edit an outgoing text message `{ bot, jid, id, text }` |
+| POST | `/api/group-update` | Rename a group and/or set its description `{ bot, jid, subject?, description? }` (admin only) |
+| POST | `/api/group-photo` | Replace the group photo (admin only) — multipart `bot`, `jid`, `file` (any image; resized to a 640×640 JPEG server-side) |
 | GET | `/api/group-invite` | Group join link (`{ link }`); fails when the bot is not a group admin |
 | GET | `/api/media` | Download media by JID + message ID |
 | GET | `/api/share/&#8203;<token>` | **Public** (no login): last N messages of a shared chat — group or private (JSON) |

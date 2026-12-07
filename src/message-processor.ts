@@ -18,6 +18,11 @@ export function getMessageContent(message: WAMessageContent | null | undefined):
     message?.viewOnceMessageV2?.message ||
     message?.viewOnceMessageV2Extension?.message ||
     message?.documentWithCaptionMessage?.message ||
+    // A child message tied to a parent: album items, the HD copy of a photo/video
+    // (paired media), the video clip of a motion photo, and edits of those. The
+    // real content sits one level down, so without peeling it the message has no
+    // text/media and lands in the "unsupported" placeholder.
+    message?.associatedChildMessage?.message ||
     message
   return content === message ? content : getMessageContent(content)
 }
@@ -47,7 +52,8 @@ export function isViewOnceMessage(message: WAMessageContent | null | undefined):
     content?.videoMessage?.viewOnce ||
     content?.audioMessage?.viewOnce ||
     (message?.ephemeralMessage?.message && isViewOnceMessage(message.ephemeralMessage.message)) ||
-    (message?.documentWithCaptionMessage?.message && isViewOnceMessage(message.documentWithCaptionMessage.message))
+    (message?.documentWithCaptionMessage?.message && isViewOnceMessage(message.documentWithCaptionMessage.message)) ||
+    (message?.associatedChildMessage?.message && isViewOnceMessage(message.associatedChildMessage.message))
   )
 }
 
@@ -597,6 +603,27 @@ export function messageAlbum(message: WAMessageContent | null | undefined): Albu
     imageCount: Number(album.expectedImageCount || 0),
     videoCount: Number(album.expectedVideoCount || 0)
   }
+}
+
+// -------- HD (paired) media copies --------
+
+const HD_DUAL_UPLOAD_ASSOCIATIONS = new Set(['HD_IMAGE_DUAL_UPLOAD', 'HD_VIDEO_DUAL_UPLOAD', 'HEVC_VIDEO_DUAL_UPLOAD', '5', '10', '19'])
+
+/**
+ * The parent a HD photo/video copy belongs to. WhatsApp sends media in HD as two
+ * messages: the standard copy, then the HD copy wrapped in
+ * `associatedChildMessage` and linked to the first by
+ * `messageContextInfo.messageAssociation` (HD_*_DUAL_UPLOAD + parentMessageKey).
+ * WhatsApp shows a single bubble, so the copy is an upgrade of the parent rather
+ * than a message of its own. Album items and motion-photo clips use the same
+ * wrapper without a HD association, so they stay separate messages.
+ */
+export function hdChildParent(message: WAMessageContent | null | undefined): { jid?: string; id: string } | undefined {
+  const association = (message as any)?.messageContextInfo?.messageAssociation || (getMessageContent(message) as any)?.messageContextInfo?.messageAssociation
+  if (!association || !HD_DUAL_UPLOAD_ASSOCIATIONS.has(String(association.associationType))) return undefined
+  const parentId = association.parentMessageKey?.id
+  if (!parentId) return undefined
+  return { jid: association.parentMessageKey?.remoteJid || undefined, id: parentId }
 }
 
 /** Chat-list / album-bubble label for an album, e.g. 'אלבום (2 תמונות, 1 וידאו)'. */

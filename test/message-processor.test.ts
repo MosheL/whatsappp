@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { albumPreviewLabel, isForwardedMessage, isSupportedMessageType, isTransportMessage, messageAlbum, messageLinkPreview, messageMasked, messageOtpData, messagePatchFromContent, messageText, messageType, messageInteractiveData, messageLocation, quotedFromIncomingMessage, unwrapMessageForMedia } from '../src/message-processor.ts'
+import { albumPreviewLabel, isForwardedMessage, isSupportedMessageType, isTransportMessage, hdChildParent, isViewOnceMessage, messageAlbum, messageContext, messageLinkPreview, messageMasked, messageOtpData, messagePatchFromContent, messageText, messageType, messageInteractiveData, messageLocation, messageMedia, quotedFromIncomingMessage, unwrapMessageForMedia } from '../src/message-processor.ts'
 
 // -------- OTP (authentication template) messages --------
 
@@ -464,4 +464,84 @@ test('handles location message wrapped in view-once message', () => {
   assert.equal(loc?.latitude, 32.1093)
   assert.equal(loc?.longitude, 34.8647)
   assert.equal(loc?.name, 'Petah Tikva')
+})
+
+// -------- Associated child messages (albums, HD copies, motion photos, edits) --------
+
+test('unwraps associatedChildMessage so album items and HD copies render as their real content', () => {
+  // WhatsApp delivers album items and the HD copy of a photo/video as a child
+  // message tied to a parent: the real media sits inside associatedChildMessage.
+  const content: any = {
+    messageContextInfo: {
+      messageAssociation: { associationType: 'HD_IMAGE_DUAL_UPLOAD', parentMessageKey: { id: 'parent-1' } }
+    },
+    associatedChildMessage: {
+      message: {
+        imageMessage: { caption: 'התמונה באיכות גבוהה', mimetype: 'image/jpeg', fileLength: 10 }
+      }
+    }
+  }
+
+  assert.equal(messageType(content), 'imageMessage')
+  assert.equal(messageText(content), 'התמונה באיכות גבוהה')
+  assert.equal(isSupportedMessageType(messageType(content) as string), true)
+  assert.equal(messageMedia(content, 'imageMessage')?.kind, 'image')
+})
+
+test('keeps the caption and quoted context of a child message', () => {
+  const content: any = {
+    associatedChildMessage: {
+      message: {
+        videoMessage: {
+          caption: 'סרטון',
+          mimetype: 'video/mp4',
+          contextInfo: { stanzaId: 'quoted-1', participant: '972501234567@s.whatsapp.net', quotedMessage: { conversation: 'מה זה?' } }
+        }
+      }
+    }
+  }
+
+  assert.equal(messageType(content), 'videoMessage')
+  assert.equal(messageText(content), 'סרטון')
+  assert.equal(messageContext(content)?.stanzaId, 'quoted-1')
+})
+
+test('peels associatedChildMessage for the Baileys media downloader', () => {
+  const original: any = {
+    key: { id: 'hd-copy' },
+    message: {
+      associatedChildMessage: {
+        message: { imageMessage: { directPath: '/v/t62.7118-24/hd.enc', mediaKey: Buffer.from('key') } }
+      }
+    }
+  }
+
+  const normalized: any = unwrapMessageForMedia(original)
+  assert.equal(normalized.message.imageMessage.directPath, '/v/t62.7118-24/hd.enc')
+  assert.equal(normalized.message.imageMessage.url, '')
+})
+
+test('detects view-once media behind an associatedChildMessage wrapper', () => {
+  const content: any = {
+    associatedChildMessage: {
+      message: { viewOnceMessageV2: { message: { imageMessage: { viewOnce: true, mimetype: 'image/jpeg' } } } }
+    }
+  }
+
+  assert.equal(isViewOnceMessage(content), true)
+})
+
+test('hdChildParent links a HD copy to its parent, and only for HD dual uploads', () => {
+  const hdImage: any = {
+    messageContextInfo: { messageAssociation: { associationType: 'HD_IMAGE_DUAL_UPLOAD', parentMessageKey: { id: 'sd-1', remoteJid: 'chat@s.whatsapp.net' } } },
+    associatedChildMessage: { message: { imageMessage: { mimetype: 'image/jpeg' } } }
+  }
+  assert.deepEqual(hdChildParent(hdImage), { jid: 'chat@s.whatsapp.net', id: 'sd-1' })
+  // Association ids also arrive as numbers.
+  assert.deepEqual(hdChildParent({ messageContextInfo: { messageAssociation: { associationType: 19, parentMessageKey: { id: 'sd-2' } } } } as any), { jid: undefined, id: 'sd-2' })
+  // Album items, motion-photo clips and plain messages are not HD copies.
+  assert.equal(hdChildParent({ messageContextInfo: { messageAssociation: { associationType: 'MEDIA_ALBUM', parentMessageKey: { id: 'album-1' } } } } as any), undefined)
+  assert.equal(hdChildParent({ messageContextInfo: { messageAssociation: { associationType: 'HD_IMAGE_DUAL_UPLOAD' } } } as any), undefined)
+  assert.equal(hdChildParent({ conversation: 'hi' } as any), undefined)
+  assert.equal(hdChildParent(undefined), undefined)
 })

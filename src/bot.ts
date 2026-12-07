@@ -59,6 +59,7 @@ import {
   messageOtpData,
   messageAlbum,
   albumPreviewLabel,
+  hdChildParent,
   phoneFromVcard
 } from './message-processor.ts'
 import { MessageStore } from './message-store.ts'
@@ -136,6 +137,20 @@ function parseWaVersion(raw: string): WAVersion | undefined {
   if (parts.length === 3) return [parts[0], parts[1], parts[2]]
   if (parts.length === 1) return [2, 3000, parts[0]]
   return undefined
+}
+
+/**
+ * WhatsApp answers group edits with English Boom errors. Translate the ones the UI
+ * can act on (the bot is not an admin, the group is gone) instead of leaking the
+ * protocol text, which reads like a crash.
+ */
+function groupEditError(err: any, target: 'name' | 'description' | 'photo'): Error {
+  const what = target === 'name' ? 'את שם הקבוצה' : target === 'photo' ? 'את תמונת הקבוצה' : 'את תיאור הקבוצה'
+  const text = String(err?.message || err || '')
+  const status = Number(err?.output?.statusCode || err?.statusCode || 0)
+  if (status === 403 || /not-authorized|not authorized|forbidden/i.test(text)) return new Error(`רק מנהלי הקבוצה יכולים לשנות ${what}`)
+  if (status === 404 || /item-not-found/i.test(text)) return new Error('הקבוצה לא נמצאה — ייתכן שהמספר הוסר ממנה')
+  return new Error(`שינוי ${what} נכשל: ${text || 'שגיאה לא ידועה'}`)
 }
 
 function resolveWaVersion(): WAVersion {
@@ -1369,12 +1384,66 @@ export class Bot {
     if (!this.sock) throw new Error('Socket not connected')
     jid = this.contactCache.resolveOutgoingJid(jid)
     if (!isJidGroup(jid)) throw new Error('Not a group')
+    const canonical = this.contactCache.canonicalJid(jid)
     if (subject !== undefined && subject !== null) {
-      await this.sock.groupUpdateSubject(jid, String(subject))
+      try {
+        await this.sock.groupUpdateSubject(jid, String(subject))
+      } catch (err: any) {
+        throw groupEditError(err, 'name')
+      }
+      // WhatsApp echoes the change as an app-state patch that can land seconds
+      // later (or not at all), while the throttled group-metadata cache holds the
+      // old subject for up to ten minutes — so the chat list kept showing the old
+      // name after a successful rename. Apply the new subject here and drop the
+      // cache entry, so the next refresh cannot bring the old name back.
+      this.contactCache.upsertGroupMetadata(canonical, { subject: String(subject) })
+      await this.redis.del(this.groupMetadataCacheKey(canonical)).catch(() => {})
     }
     if (description !== undefined && description !== null) {
-      await this.sock.groupUpdateDescription(jid, String(description))
+      try {
+        await this.sock.groupUpdateDescription(jid, String(description))
+      } catch (err: any) {
+        throw groupEditError(err, 'description')
+      }
+      await this.redis.del(this.groupMetadataCacheKey(canonical)).catch(() => {})
     }
+  }
+
+  /**
+   * Replace the group photo with an uploaded image. WhatsApp wants a square JPEG,
+   * so the file is resized here — any photo or screenshot works. The same bytes
+   * are cached as the group's avatar immediately: the profile-picture IQ keeps
+   * returning the old URL for a while after the change, which would otherwise
+   * leave the UI showing the previous photo.
+   */
+  async setGroupPhoto(jid: string, image: Buffer) {
+    if (!this.sock) throw new Error('Socket not connected')
+    jid = this.contactCache.resolveOutgoingJid(jid)
+    if (!isJidGroup(jid)) throw new Error('Not a group')
+    let photo: Buffer
+    try {
+      photo = await sharp(image, { failOn: 'none' }).rotate()
+        .resize({ width: 640, height: 640, fit: 'cover', position: 'centre' })
+        .jpeg({ quality: 88 })
+        .toBuffer()
+    } catch {
+      throw new Error('לא ניתן לקרוא את התמונה שהועלתה')
+    }
+    try {
+      await this.sock.updateProfilePicture(jid, photo)
+    } catch (err: any) {
+      throw groupEditError(err, 'photo')
+    }
+    const canonical = this.contactCache.canonicalJid(jid)
+    await this.cacheAvatarVariants(canonical, photo)
+    this.avatarFailures.delete(canonical)
+    const chat = this.chats.get(canonical)
+    if (chat) {
+      chat.avatarVersion = Date.now()
+      this.persistChat(chat)
+      this.events.emit('event', { type: 'chat', bot: this.authKey, chat })
+    }
+    return true
   }
 
   /**
@@ -2080,6 +2149,12 @@ export class Bot {
       return
     }
 
+    const hdChild = this.hdChildPatch(msg)
+    if (hdChild) {
+      this.updateStoredMessage(hdChild.jid, hdChild.id, hdChild.patch)
+      return
+    }
+
     const jid = this.contactCache.messageRemoteJid(msg)
     if (shouldIgnoreUiJid(jid)) return
     if (!fromMe && msg.pushName) {
@@ -2324,6 +2399,34 @@ export class Bot {
     }
   }
 
+  /**
+   * A photo/video sent in HD arrives twice: the standard copy, then the HD copy
+   * wrapped in `associatedChildMessage` and linked to it by
+   * `messageContextInfo.messageAssociation`. WhatsApp shows one bubble, so the
+   * copy upgrades the parent we already hold (its raw payload is what the media
+   * downloader reads, so the bubble gets the HD file) instead of adding a second
+   * bubble with the same picture. Without a stored parent the copy is the only
+   * thing we have, so it is recorded as a message of its own.
+   */
+  hdChildPatch(msg: WAMessage): { jid: string; id: string; patch: MessagePatch } | undefined {
+    const parent = hdChildParent(msg.message)
+    if (!parent) return
+    const jid = this.contactCache.canonicalJid(parent.jid || this.contactCache.messageRemoteJid(msg))
+    if (shouldIgnoreUiJid(jid)) return
+    const stored = (this.messages.get(jid) || []).find(message => message.id === parent.id)
+    if (!stored) return
+    const type = messageType(msg.message)
+    return {
+      jid,
+      id: parent.id,
+      patch: {
+        raw: { ...msg, key: { ...msg.key, remoteJid: jid } } as WAMessage,
+        media: messageMedia(msg.message, type) || stored.media,
+        text: messageText(msg.message) || stored.text
+      }
+    }
+  }
+
   isRevokeProtocol(protocol: any) {
     return protocol?.type === 0 || protocol?.type === 'REVOKE'
   }
@@ -2354,6 +2457,10 @@ export class Bot {
   updateStoredMessage(jid: string, id: string, patch: MessagePatch) {
     jid = this.contactCache.canonicalJid(jid)
     patch = this.chatStore.normalizeMessagePatch(patch)
+    // The raw payload is server-side only (media downloads, quoting); shipping it
+    // to the UI would send a whole protobuf with every patch.
+    const publicPatch = { ...patch }
+    delete publicPatch.raw
     const messages = this.messages.get(jid) || []
     const index = messages.findIndex(message => message.id === id)
     if (index >= 0) {
@@ -2361,7 +2468,7 @@ export class Bot {
       this.messages.set(jid, messages)
       this.messageStore.persistSingleMessage(jid, messages[index])
       this.chatStore.updateChatFromEditedMessage(jid, messages[index])
-      this.events.emit('event', { type: 'message-update', bot: this.authKey, jid, id, patch })
+      this.events.emit('event', { type: 'message-update', bot: this.authKey, jid, id, patch: publicPatch })
       return
     }
 
@@ -2372,11 +2479,13 @@ export class Bot {
       const message = this.chatStore.mergeMessagePatch(JSON.parse(raw), patch)
       this.messageStore.persistSingleMessage(jid, message)
       this.chatStore.updateChatFromEditedMessage(jid, message)
-      this.events.emit('event', { type: 'message-update', bot: this.authKey, jid, id, patch })
+      this.events.emit('event', { type: 'message-update', bot: this.authKey, jid, id, patch: publicPatch })
     }).catch(() => {})
   }
 
   async updateStoredMessageById(id: string, patch: MessagePatch): Promise<boolean> {
+    const publicPatch = { ...patch }
+    delete publicPatch.raw
     // First pass: search all in-memory chats (fast, no Redis)
     for (const [candidateJid, messages] of this.messages.entries()) {
       const index = messages.findIndex(message => message.id === id)
@@ -2385,7 +2494,7 @@ export class Bot {
       this.messages.set(candidateJid, messages)
       this.messageStore.persistSingleMessage(candidateJid, messages[index])
       this.chatStore.updateChatFromEditedMessage(candidateJid, messages[index])
-      this.events.emit('event', { type: 'message-update', bot: this.authKey, jid: candidateJid, id, patch })
+      this.events.emit('event', { type: 'message-update', bot: this.authKey, jid: candidateJid, id, patch: publicPatch })
       return true
     }
 
@@ -2397,7 +2506,7 @@ export class Bot {
       const message = this.chatStore.mergeMessagePatch(JSON.parse(raw), patch)
       this.messageStore.persistSingleMessage(candidateJid, message)
       this.chatStore.updateChatFromEditedMessage(candidateJid, message)
-      this.events.emit('event', { type: 'message-update', bot: this.authKey, jid: candidateJid, id, patch })
+      this.events.emit('event', { type: 'message-update', bot: this.authKey, jid: candidateJid, id, patch: publicPatch })
       return true
     }
     return false

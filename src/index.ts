@@ -869,6 +869,31 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     return
   }
 
+  if (req.method === 'POST' && url.pathname === '/api/group-photo') {
+    try {
+      const data = await readMultipart(req)
+      const bot = bots.get(data.fields.bot)
+      if (!bot) {
+        sendJson(res, 404, { error: 'לקוח לא נמצא' })
+        return
+      }
+      const jid = data.fields.jid || ''
+      if (!jid || !data.file) {
+        sendJson(res, 400, { error: 'חסר מזהה קבוצה או קובץ' })
+        return
+      }
+      if (!/^image\//i.test(data.file.mimeType) && !/\.(jpe?g|png|webp|gif|bmp|heic|heif)$/i.test(data.file.fileName)) {
+        sendJson(res, 400, { error: 'אפשר להעלות רק תמונה' })
+        return
+      }
+      await bot.setGroupPhoto(jid, data.file.buffer)
+      sendJson(res, 200, { ok: true })
+    } catch (err: any) {
+      sendJson(res, 500, { error: err?.message || 'שינוי תמונת הקבוצה נכשל' })
+    }
+    return
+  }
+
   if (req.method === 'GET' && url.pathname === '/api/media') {
     try {
       const bot = bots.get(url.searchParams.get('bot') || '')

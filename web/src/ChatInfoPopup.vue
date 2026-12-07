@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { initials, avatarUrl } from './helpers.js'
+import { initials, avatarUrl, setAvatarCache } from './helpers.js'
 import Window from './Window.vue'
 
 const props = defineProps({
@@ -21,6 +21,12 @@ const addPhone = ref('')
 const adding = ref(false)
 const actionError = ref('')
 const avatarFailed = ref(false)
+// Local cache-buster for a photo this user just uploaded: the chat event with the
+// new avatarVersion may arrive a moment later, and the browser would otherwise
+// serve the previous photo from its own cache.
+const avatarStamp = ref(0)
+const photoSaving = ref(false)
+const photoInputRef = ref(null)
 
 // -------- Edit group name / description --------
 const editingName = ref(false)
@@ -30,7 +36,49 @@ const nameDraft = ref('')
 const descDraft = ref('')
 
 function avatarSrc() {
-  return avatarFailed.value ? '' : avatarUrl(props.chat, props.selectedBot, true)
+  if (avatarFailed.value || !props.chat?.jid) return ''
+  const version = Math.max(Number(props.chat.avatarVersion || 0), avatarStamp.value)
+  return avatarUrl({ ...props.chat, avatarVersion: version }, props.selectedBot, true)
+}
+
+// -------- Change the group photo --------
+
+function pickGroupPhoto() {
+  if (photoSaving.value || !isGroup.value || !props.chat?.jid) return
+  photoInputRef.value?.click()
+}
+
+async function onGroupPhotoPicked(event) {
+  const file = event.target?.files?.[0]
+  // Reset the input so picking the same file twice fires `change` again.
+  if (event.target) event.target.value = ''
+  if (!file || !props.chat?.jid) return
+  if (!/^image\//i.test(file.type)) {
+    actionError.value = 'אפשר להעלות רק תמונה'
+    return
+  }
+  if (file.size > 16 * 1024 * 1024) {
+    actionError.value = 'התמונה גדולה מדי (מקסימום 16MB)'
+    return
+  }
+  photoSaving.value = true
+  actionError.value = ''
+  try {
+    const body = new FormData()
+    body.append('bot', props.selectedBot)
+    body.append('jid', props.chat.jid)
+    body.append('file', file, file.name || 'group-photo.jpg')
+    await api('/api/group-photo', { method: 'POST', body })
+    avatarFailed.value = false
+    avatarStamp.value = Date.now()
+    // The group may have had no photo before, which caches it as "no avatar".
+    setAvatarCache(props.chat.jid, true)
+    emit('chat-changed')
+  } catch (err) {
+    actionError.value = err.message
+  } finally {
+    photoSaving.value = false
+  }
 }
 
 // Open the full-resolution avatar in a new browser tab (matching the
@@ -437,6 +485,7 @@ watch(() => props.chat, (chat) => {
   addPhone.value = ''
   actionError.value = ''
   avatarFailed.value = false
+  avatarStamp.value = 0
   showAddModal.value = false
   showGroupsModal.value = false
   managedGroupList.value = []
@@ -471,22 +520,33 @@ watch(() => props.chat, (chat) => {
   >
     <section class="chat-info-body">
       <div class="chat-info-hero">
-        <img
-          v-if="avatarSrc()"
-          :src="avatarSrc()"
-          alt=""
-          class="chat-info-avatar image"
-          draggable="false"
-          title="הצג בגודל מלא"
-          @click="openOriginalAvatar"
-          @error="onAvatarError"
-        />
-        <span
-          v-else
-          class="chat-info-avatar"
-          title="הצג בגודל מלא"
-          @click="openOriginalAvatar()"
-        >{{ chat?.name ? initials(chat) : (chat?.jid || '?').slice(0, 2) }}</span>
+        <div class="chat-info-hero-avatar">
+          <img
+            v-if="avatarSrc()"
+            :src="avatarSrc()"
+            alt=""
+            class="chat-info-avatar image"
+            draggable="false"
+            title="הצג בגודל מלא"
+            @click="openOriginalAvatar"
+            @error="onAvatarError"
+          />
+          <span
+            v-else
+            class="chat-info-avatar"
+            title="הצג בגודל מלא"
+            @click="openOriginalAvatar()"
+          >{{ chat?.name ? initials(chat) : (chat?.jid || '?').slice(0, 2) }}</span>
+          <button
+            v-if="isGroup"
+            type="button"
+            class="chat-info-photo-edit"
+            :disabled="photoSaving"
+            :title="photoSaving ? 'מעלה תמונה…' : 'החלף תמונת קבוצה'"
+            @click.stop="pickGroupPhoto"
+          >{{ photoSaving ? '⏳' : '📷' }}</button>
+          <input ref="photoInputRef" class="hidden-file-input" type="file" accept="image/*" @change="onGroupPhotoPicked" />
+        </div>
         <div class="chat-info-identity">
           <div class="chat-info-name-row">
             <template v-if="editingName">
