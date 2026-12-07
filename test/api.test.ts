@@ -126,6 +126,36 @@ test('connect / disconnect / unlink routes drive the bot from the UI session', a
   }
 })
 
+test('diagnostics is authenticated, read-only and per bot', async () => {
+  const cookie = await login()
+  const fakeBot: any = {
+    botId: 'bot1',
+    authKey: 'auth',
+    status: () => ({ id: '', authKey: 'auth', label: 'fake', connection: 'open', linked: true, qr: '', chatCount: 0, unreadSessionCount: 0 }),
+    diagnostics: async () => ({
+      bot: 'bot1', connection: 'open', linked: true, chats: 3, groups: 1, pendingUndecrypted: 0,
+      health: { undecryptable: 0, recovered: 0, accountPurges: 0, redisErrors: 0 },
+      authStore: { available: true, preKeys: 5, sessions: 7, senderKeys: 2 },
+      redis: { policy: 'noeviction', usedMemory: 10, maxMemory: 100 },
+      warnings: []
+    })
+  }
+  bots.set('bot1', fakeBot)
+  try {
+    const anonymous = await json('/api/diagnostics')
+    assert.equal(anonymous.response.status, 401, 'it exposes account internals, so it needs the session')
+
+    const { response, body } = await json('/api/diagnostics?bot=bot1', { headers: { Cookie: cookie } })
+    assert.equal(response.status, 200)
+    assert.equal(body.bots.length, 1)
+    assert.equal(body.bots[0].id, 'bot1', 'the map key is what the UI selects on')
+    assert.equal(body.bots[0].authStore.preKeys, 5)
+    assert.equal(body.bots[0].redis.policy, 'noeviction')
+  } finally {
+    bots.delete('bot1')
+  }
+})
+
 test('a failing connect surfaces the bot error', async () => {
   const cookie = await login()
   const fakeBot: any = {

@@ -1892,6 +1892,11 @@ function closeUploadModal() {
 }
 
 function onKeydown(event) {
+  // Swallow the browser's Ctrl/Cmd+S "save page" dialog so it never pops up over the app.
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && (event.key === 's' || event.key === 'S')) {
+    event.preventDefault()
+    return
+  }
   // The edit popup owns Escape while it is open.
   if (event.key === 'Escape' && editingMessage.value) { closeEdit(); return }
   if (event.key === 'Escape' && showUploadModal.value) closeUploadModal()

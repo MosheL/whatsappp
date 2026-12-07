@@ -64,6 +64,7 @@ import {
 import { MessageStore } from './message-store.ts'
 import { mergeMessagePatch, messageStatusRank, isMessageEditable } from './message-utils.ts'
 import { prepareAudioUpload } from './audio-convert.ts'
+import { authStoreWarnings, classifyAuthFields, describeWarnings, parseRedisInfo, readRedisMemory, type AuthStoreSummary, type RedisMemory } from './redis-health.ts'
 
 const redisOptions = {
   host: process.env.REDIS_HOST ?? '127.0.0.1',
@@ -72,6 +73,8 @@ const redisOptions = {
   db: 6
 }
 const sharedWhatsAppNames = new Map<string, string>()
+/** The Redis/Signal audit is about the store, not the account: run it once per process. */
+let authStoreAudited = false
 
 const CACHE_LIMIT = 100
 const MEMORY_MESSAGE_LIMIT = 300
@@ -105,6 +108,10 @@ const RECONNECT_MAX_DELAY_MS = Number(process.env.WA_RECONNECT_MAX_DELAY_MS || 6
 /** Ceiling for repeated 403/405 refusals: reconnecting faster only earns a rate-limit ban. */
 const RECONNECT_REFUSED_MAX_DELAY_MS = Number(process.env.WA_RECONNECT_REFUSED_MAX_DELAY_MS || 5 * 60 * 1000)
 const RECONNECT_ESCALATED_DELAY_MS = Number(process.env.WA_RECONNECT_ESCALATED_DELAY_MS || 2000)
+// A broken session fails repeatedly and fast. One such close must not cost the user
+// the stored history, so the purge waits for a streak (see the socket close handler).
+const SESSION_ERROR_LIMIT = Number(process.env.WA_SESSION_ERROR_LIMIT || 3)
+const SESSION_ERROR_WINDOW_MS = Number(process.env.WA_SESSION_ERROR_WINDOW_MS || 10 * 60 * 1000)
 /** Default on startup: open a socket even before the UI is opened (legacy behaviour). */
 const AUTO_CONNECT = process.env.WA_AUTO_CONNECT !== 'false'
 /** Cap on the "unlink this device" request, so a stalled socket cannot hang the HTTP call. */
@@ -299,6 +306,32 @@ export class Bot {
   avatarActive = 0
   scheduledQueueKey: string
   scheduledSender: NodeJS.Timeout | undefined
+  /**
+   * Ground truth for "why did messages stop?", kept in memory because the answer
+   * has to be readable *after* the failure, from a UI that was never restarted.
+   */
+  health = {
+    /** Sockets opened since boot (a reconnect storm looks like a big number). */
+    socketOpens: 0,
+    /** Envelopes we received but could not decrypt (their content was not delivered). */
+    undecryptable: 0,
+    /** Of those, how many were later recovered by a retried copy. */
+    recovered: 0,
+    /** Account data purges - each one costs a QR scan and all stored history. */
+    accountPurges: 0,
+    lastPurgeReason: '',
+    lastPurgeAt: 0,
+    /** Redis client errors (connection lost, OOM on write, ACL denial). */
+    redisErrors: 0,
+    lastRedisError: '',
+    lastRedisErrorAt: 0,
+    /** Session-error closes that did not (yet) escalate to a purge. */
+    sessionErrors: 0,
+    /** `delivery` times of the last few undecryptable envelopes, newest first. */
+    recentUndecryptable: [] as Array<{ at: number, jid: string, id?: string, from?: string, reason: string }>
+  }
+  /** Timestamps of recent session-error closes, to tell a blip from a broken session. */
+  sessionErrorTimes: number[] = []
   /** Test seam: overrides the ffmpeg transcode used by sendFile for unsupported audio. */
   audioTranscoder?: (file: Buffer, fileName: string, mimeType: string) => Promise<{ buffer: Buffer, fileName: string, mimeType: string } | null>
 
@@ -310,6 +343,19 @@ export class Bot {
     this.state = state
     this.saveCreds = saveCreds
     this.redis = redis
+    // ioredis re-emits connection failures and rejections as 'error' on the client;
+    // an EventEmitter 'error' with no listener *throws*, which killed the process
+    // (Node cannot keep the auth state without a socket anyway). Count them: a
+    // Redis that is refusing writes is the difference between "a message is late"
+    // and "a message can never be decrypted again".
+    if (typeof this.redis?.on === 'function') {
+      this.redis.on('error', (error: any) => {
+        this.health.redisErrors += 1
+        this.health.lastRedisError = String(error?.message || error || 'unknown')
+        this.health.lastRedisErrorAt = Date.now()
+        console.error(`${label}: redis error (${this.health.redisErrors})`, this.health.lastRedisError)
+      })
+    }
     this.chats = new Map<string, UiChat>()
     this.messages = new Map<string, UiMessage[]>()
     this.contacts = new Map<string, Partial<Contact>>()
@@ -431,6 +477,78 @@ export class Bot {
   }
 
   // -------- Public API --------
+
+  /** `<authKey>:auth` - the hash baileys-redis-auth writes the Signal state to. */
+  get authStoreKey() { return `${this.authKey}:auth` }
+
+  /**
+   * Everything needed to tell the ways "messages stop arriving" apart, without a
+   * restart and without guessing: is the socket up, what failed last, and is the
+   * Signal state in Redis still complete?
+   */
+  async diagnostics() {
+    const store = await this.authStoreHealth()
+    const redis = await this.redisMemoryHealth()
+    const groups = [...this.chats.values()].filter(chat => chat.isGroup).length
+    const pendingUndecrypted = [...this.messages.values()]
+      .reduce((count, messages) => count + messages.filter(message => message.undecrypted).length, 0)
+    return {
+      bot: this.botId,
+      authKey: this.authKey,
+      label: this.label,
+      account: this.id,
+      connection: this.connection,
+      enabled: this.enabled,
+      linked: Boolean(this.state?.creds?.registered),
+      qr: Boolean(this.qr),
+      chats: this.chats.size,
+      groups,
+      contacts: this.contacts.size,
+      pendingUndecrypted,
+      health: { ...this.health, recentUndecryptable: this.health.recentUndecryptable.slice(0, 5) },
+      authStore: store,
+      redis,
+      warnings: authStoreWarnings({
+        policy: redis?.policy,
+        usedMemory: redis?.usedMemory,
+        maxMemory: redis?.maxMemory,
+        store,
+        groupChats: groups,
+        pendingUndecrypted
+      })
+    }
+  }
+
+  /** Read `<authKey>:auth` without failing the whole report when Redis is unreachable. */
+  async authStoreHealth(): Promise<AuthStoreSummary> {
+    try {
+      const fields: string[] = await this.redis.hkeys(this.authStoreKey)
+      const summary = classifyAuthFields(fields)
+      // One hash holding the whole Signal state is a blast-radius question;
+      // MEMORY USAGE is the cheapest honest answer (best effort, may be denied).
+      const bytes = await this.redis.call?.('MEMORY', 'USAGE', this.authStoreKey).catch(() => undefined)
+      if (typeof bytes === 'number' && bytes > 0) summary.bytes = bytes
+      return summary
+    } catch (err: any) {
+      return {
+        available: false, fields: 0, preKeys: 0, sessions: 0, senderKeys: 0, senderKeyMemory: 0, appStateKeys: 0, creds: false,
+        error: String(err?.message || err)
+      } as AuthStoreSummary
+    }
+  }
+
+  /** INFO memory is the one Redis surface we can count on (CONFIG is often denied). */
+  async redisMemoryHealth(): Promise<RedisMemory | undefined> {
+    try {
+      return readRedisMemory(parseRedisInfo(await this.redis.info('memory')))
+    } catch (err: any) {
+      const reason = String(err?.message || err)
+      this.health.lastRedisError = `INFO memory failed: ${reason}`
+      this.health.lastRedisErrorAt = Date.now()
+      console.warn(`${this.label}: cannot read Redis memory stats (${reason})`)
+      return undefined
+    }
+  }
 
   status(): BotStatus {
     const chats = this.listChats()
@@ -710,7 +828,11 @@ export class Bot {
     return { ok: true, forceSnapshot }
   }
 
-  async purgeAccountData() {
+  async purgeAccountData(reason = 'manual') {
+    this.health.accountPurges += 1
+    this.health.lastPurgeReason = reason
+    this.health.lastPurgeAt = Date.now()
+    console.warn(`${this.label}: PURGING the WhatsApp session and its cached history`, { reason, purges: this.health.accountPurges })
     await Promise.all([
       deleteHSetKeys({ redis: this.redis, sessionId: this.authKey, logger: console.log }),
       // Keep the UI's connect/disconnect preference: it belongs to the operator,
@@ -1837,6 +1959,7 @@ export class Bot {
     // A placeholder written for a message we could not decrypt, now replaced by
     // the retried, decryptable copy (same id): the open UI must be told to swap it.
     const wasUndecrypted = Boolean(existing?.undecrypted) && !item.undecrypted
+    if (wasUndecrypted) this.health.recovered += 1
     let storedMessage = item
     if (isNew) {
       messages.push(item)
@@ -1878,7 +2001,6 @@ export class Bot {
       const currentMessages = this.messages.get(item.jid)
       const currentMessage = currentMessages?.find(m => m.id === storedMessage.id)
       const messageData = currentMessage || storedMessage
-      console.log('📥 recordUiMessage callback:', 'found currentMessage:', Boolean(currentMessage), 'messageData.status:', messageData.status, 'chat.lastMessageStatus before:', chat.lastMessageStatus)
       if (displayable && isLatestKnown) {
         chat.lastMessageId = messageData.id
         chat.lastMessage = messageData.text || (messageData.viewOnce ? viewOnceLabel(messageData.viewOnceType) : messageData.contact ? (messageData.contact.contacts?.length ? 'אנשי קשר' : 'איש קשר') : messageData.media?.kind === 'image' ? 'תמונה' : messageData.media?.kind === 'video' ? 'וידאו' : messageData.media?.kind === 'document' ? 'קובץ' : messageData.masked || messageData.type === 'placeholderMessage' ? 'קוד אימות (מוסתר)' : messageData.otp ? `קוד אימות: ${messageData.otp.code}` : messageData.album || messageData.type === 'albumMessage' ? albumPreviewLabel(messageData.album) : messageData.interactiveData ? interactivePreviewLabel(messageData.interactiveData) : messageData.location ? (messageData.location.name || 'מיקום') : isSupportedMessageType(messageData.type) ? messageData.type : 'הודעה לא נתמכת')
@@ -2075,6 +2197,13 @@ export class Bot {
     const verifiedBusiness = String((msg as any).verifiedBizName || '')
     let sender = fromMe ? 'אני' : this.contactCache.senderDisplayName(msg.key, msg.pushName || jid)
     if (!fromMe && (!sender || /^\+?[\d\- ]+$/.test(sender)) && verifiedBusiness && !isMaskedPhoneName(verifiedBusiness)) sender = verifiedBusiness
+    if (undecryptedReason) {
+      this.health.undecryptable += 1
+      this.health.recentUndecryptable = [
+        { at: Date.now(), jid, id: msg.key.id || '', from: msg.key.participant || msg.key.remoteJid || '', reason: undecryptedReason },
+        ...this.health.recentUndecryptable
+      ].slice(0, 20)
+    }
 
     const item: UiMessage = {
       id: msg.key.id || `${Date.now()}`,
@@ -2609,6 +2738,8 @@ export class Bot {
         this.connection = 'open'
         this.qr = ''
         this.reconnectAttempts = 0
+        this.sessionErrorTimes = []
+        this.health.socketOpens += 1
         this.emitStatus()
         this.syncExistingChatSettings().catch(() => {})
         console.log(`${this.label}: connected to WhatsApp`)
@@ -2652,15 +2783,41 @@ export class Bot {
         console.log(`${this.label}: connection closed`, lastDisconnect?.error)
 
         const status = err?.output?.statusCode || err?.status || err?.code || 'unknown'
-        const shouldLogout =
-          status === DisconnectReason.loggedOut ||
-          /logged.?out|401|logout/i.test(String(status)) ||
-          /invalid session|bad session|multi.*auth/i.test(String(err))
+        const statusCode = Number(status)
+        // 401 is the only status that means *this device was unlinked*. It used to be
+        // inferred from the message text too ("invalid session", "bad session",
+        // "multi...auth"), which also matches transient stream/server errors: one of
+        // those wiped the Signal state, and every message after it stayed
+        // undecryptable until the account was paired again. The text of an error is
+        // not evidence about the account, so it may no longer delete credentials.
+        const unlinked = statusCode === DisconnectReason.loggedOut || statusCode === 401
+        const sessionLooksBroken = !unlinked && (
+          statusCode === DisconnectReason.badSession ||
+          statusCode === DisconnectReason.multideviceMismatch ||
+          /invalid session|bad session|multi.?device.*mismatch/i.test(String(err?.message || err))
+        )
 
         try { sock?.end?.() } catch {}
+
+        let shouldLogout = unlinked
+        if (sessionLooksBroken) {
+          // A really broken session fails again at once; a single 5xx or a dropped
+          // connection does not. Wait for the streak instead of trusting one close.
+          this.health.sessionErrors += 1
+          const now = Date.now()
+          this.sessionErrorTimes = this.sessionErrorTimes.filter(at => now - at < SESSION_ERROR_WINDOW_MS)
+          this.sessionErrorTimes.push(now)
+          shouldLogout = this.sessionErrorTimes.length >= SESSION_ERROR_LIMIT
+          console.warn(`${this.label}: session error (${this.sessionErrorTimes.length}/${SESSION_ERROR_LIMIT} in ${Math.round(SESSION_ERROR_WINDOW_MS / 60000)}min) - ${shouldLogout ? 'purging the session' : 'keeping it and reconnecting'}`, {
+            status: statusCode || String(status),
+            message: String(err?.message || err)
+          })
+        }
+
         if (shouldLogout) {
+          this.sessionErrorTimes = []
           try {
-            await this.purgeAccountData()
+            await this.purgeAccountData(unlinked ? 'whatsapp-unlinked (401)' : 'repeated session errors')
           } catch (purgeError: any) {
             console.error(`${this.label}: failed purging unlinked account data`, purgeError.message)
           }
@@ -3088,6 +3245,22 @@ export class Bot {
     }
   }
 
+  /** Log the health of the Redis holding the Signal state, once per process. */
+  async auditAuthStore() {
+    if (authStoreAudited) return
+    authStoreAudited = true
+    const report = await this.diagnostics()
+    if (this.health.redisErrors || !report.authStore.available) {
+      console.warn(`${this.label}: cannot read the Signal state from Redis`, { error: (report.authStore as any).error })
+    }
+    console.log(`${this.label}: Signal state in Redis`, {
+      hash: this.authStoreKey,
+      ...report.authStore,
+      redis: report.redis
+    })
+    for (const warning of describeWarnings(report.warnings)) console.warn(`${this.label}: ${warning}`)
+  }
+
   async init() {
     await this.contactCache.restoreUiCache()
     // Self-heal personal chat names from the contact cache (contacts are restored
@@ -3113,6 +3286,10 @@ export class Bot {
       }
     }
     this.enabled = await this.restoreEnabled()
+    // Audit the store the Signal state lives in *before* the first socket: a Redis
+    // that is allowed to evict, or is nearly full, loses that state silently and the
+    // symptom ("some messages, from some senders, on some days") has no other trace.
+    await this.auditAuthStore()
     if (!this.enabled) {
       this.connection = 'disconnected'
       console.log(`${this.label}: WhatsApp is disconnected in the UI, waiting for the connect request`)

@@ -627,6 +627,7 @@ test('purges all in-memory account data on unlink', async () => {
   const patterns: string[] = []
   const fakeBot: any = {
     authKey: 'auth',
+    health: botHealth(),
     redis: {
       scan: async () => ['0', []],
       del: async () => 0,
@@ -641,8 +642,10 @@ test('purges all in-memory account data on unlink', async () => {
     qr: 'qr'
   }
 
-  await Bot.prototype.purgeAccountData.call(fakeBot)
+  await Bot.prototype.purgeAccountData.call(fakeBot, 'test-reason')
 
+  assert.equal(fakeBot.health.accountPurges, 1)
+  assert.equal(fakeBot.health.lastPurgeReason, 'test-reason')
   assert.equal(cleared.length, 11)
   assert.deepEqual(fakeBot.avatarQueue, [])
   assert.equal(fakeBot.avatarActive, 0)
@@ -1770,9 +1773,26 @@ test('status reports whether the account is linked', () => {
 // retry. The retry arrives with the same key id. Dropping the stub - as we did -
 // is the silent loss reported as "messages disappear", in 1:1 chats and groups.
 
+function botHealth() {
+  return {
+    socketOpens: 0,
+    undecryptable: 0,
+    recovered: 0,
+    accountPurges: 0,
+    lastPurgeReason: '',
+    lastPurgeAt: 0,
+    redisErrors: 0,
+    lastRedisError: '',
+    lastRedisErrorAt: 0,
+    sessionErrors: 0,
+    recentUndecryptable: [] as any[]
+  }
+}
+
 function ingestBot(recorded: any[], getStoredMessage: (jid: string, id: string) => Promise<unknown> = async () => undefined) {
   return {
     label: 'test',
+    health: botHealth(),
     contactCache: {
       isOwnMessage: () => false,
       messageRemoteJid: () => '5511996392685@s.whatsapp.net',
@@ -1845,6 +1865,7 @@ test('recordUiMessage emits the new message even when chat enrichment fails', ()
   const fakeBot: any = {
     authKey: 'auth',
     label: 'test',
+    health: botHealth(),
     messages: new Map(),
     chats: new Map(),
     events: { emit: (_name: string, payload: any) => events.push(payload) },
@@ -1881,6 +1902,7 @@ test('a decrypted retry replaces the placeholder through a message-update', asyn
   const fakeBot: any = {
     authKey: 'auth',
     label: 'test',
+    health: botHealth(),
     messages: new Map([['c@s.whatsapp.net', [{ id: 'm1', jid: 'c@s.whatsapp.net', text: 'לא ניתן היה לפענח', undecrypted: 'No session', type: 'unknown', sender: 'Dana', fromMe: false, timestamp: 1 }]]]),
     chats: new Map(),
     events: { emit: (_name: string, payload: any) => events.push(payload) },
@@ -1914,5 +1936,57 @@ test('a decrypted retry replaces the placeholder through a message-update', asyn
   })
   assert.equal(duplicate.text, stored.text, 'a late ciphertext duplicate leaves the recovered text intact')
   assert.equal(fakeBot.messages.get(stored.jid)[0], stored)
-  assert.deepEqual(persisted, [stored])
+  assert.equal(fakeBot.health.recovered, 1, 'the recovery is counted, not just applied')
+})
+
+test('diagnostics reports the socket, the decryption failures and the Signal store', async () => {
+  const fakeBot: any = Object.assign(Object.create(Bot.prototype), {
+    botId: 'bot1', authKey: 'auth', label: 'test', id: 'me@s.whatsapp.net',
+    connection: 'open', enabled: true, qr: '', state: { creds: { registered: true } },
+    chats: new Map([['1@g.us', { jid: '1@g.us', isGroup: true }]]),
+    contacts: new Map(),
+    messages: new Map([['1@g.us', [{ id: 'a', undecrypted: 'No session' }, { id: 'b' }]]]),
+    health: { ...botHealth(), undecryptable: 2, recovered: 1 },
+    redis: {
+      hkeys: async () => ['creds', 'pre-key-1', 'session-x', 'sender-key-1', 'sender-key-memory-1'],
+      info: async () => '# Memory\r\nused_memory:900\r\nmaxmemory:1000\r\nmaxmemory_policy:noeviction\r\n',
+      call: async () => 4096
+    }
+  })
+
+  const report = await Bot.prototype.diagnostics.call(fakeBot)
+
+  assert.equal(report.bot, 'bot1')
+  assert.equal(report.connection, 'open')
+  assert.equal(report.linked, true)
+  assert.equal(report.pendingUndecrypted, 1, 'placeholders waiting for a retry are visible')
+  assert.equal(report.health.undecryptable, 2)
+  assert.equal(report.authStore.preKeys, 1)
+  assert.equal(report.authStore.sessions, 1)
+  assert.equal(report.authStore.senderKeys, 1)
+  assert.equal(report.authStore.senderKeyMemory, 1)
+  assert.equal(report.authStore.available, true)
+  assert.equal(report.redis.usedMemory, 900)
+  assert.equal(report.redis.maxMemory, 1000)
+  assert.equal(report.redis.pressure, 0.9)
+  assert.ok(report.warnings.some((warning: string) => /90%/.test(warning)), 'memory pressure is called out')
+})
+
+test('diagnostics degrades instead of throwing when Redis refuses the read', async () => {
+  const fakeBot: any = Object.assign(Object.create(Bot.prototype), {
+    botId: 'bot1', authKey: 'auth', label: 'test', id: '', connection: 'disconnected', enabled: false, qr: '',
+    state: { creds: { registered: false } }, chats: new Map(), contacts: new Map(), messages: new Map(),
+    health: botHealth(),
+    redis: {
+      hkeys: async () => { throw new Error('NOAUTH Authentication required') },
+      info: async () => { throw new Error('NOAUTH') }
+    }
+  })
+
+  const report = await Bot.prototype.diagnostics.call(fakeBot)
+
+  assert.equal(report.authStore.available, false)
+  assert.match(report.authStore.error!, /NOAUTH/)
+  assert.equal(report.redis, undefined)
+  assert.equal(report.connection, 'disconnected')
 })

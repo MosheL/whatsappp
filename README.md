@@ -293,6 +293,8 @@ disconnect survives a restart. On a fresh account the server follows
 | `WA_RECONNECT_BASE_DELAY_MS` | `5s` | First reconnect delay; doubles per failed attempt |
 | `WA_RECONNECT_MAX_DELAY_MS` | `5min` | Reconnect delay ceiling |
 | `WA_AUTO_CONNECT` | `true` | Open a WhatsApp socket at startup. `false` = stay disconnected until **התחבר** is pressed (the UI choice in Redis wins over this) |
+| `WA_SESSION_ERROR_LIMIT` | `3` | Repeated session errors that authorise discarding the stored session (a genuine break fails again within seconds; a transient one does not) |
+| `WA_SESSION_ERROR_WINDOW_MS` | `10min` | Window those errors are counted in |
 | `WA_LOGOUT_TIMEOUT_MS` | `5s` | Cap on the "unlink this device" request made by **בטל קישור**, so a stalled socket cannot hang the API call |
 | `TRANSCRIBE_URL` | empty | Full transcription endpoint URL (wins over host/port) |
 | `TRANSCRIBE_HOST` | `REDIS_HOST` | Transcription server host |
@@ -309,6 +311,7 @@ disconnect survives a restart. On a fresh account the server follows
 | Method | Path | Description |
 |--------|------|-------------|
 | POST | `/api/login` | Authenticate with password |
+| GET | `/api/diagnostics?bot=` | Read-only health report per account: socket state, decryption failures, and the Signal state in Redis (see below) |
 | POST | `/api/connect` | Connect the WhatsApp socket `{ bot }` (shows a QR when the account is not linked) |
 | POST | `/api/disconnect` | Close the socket and stop reconnecting, keeping the linked session `{ bot }` |
 | POST | `/api/unlink` | Log the device out of WhatsApp and drop its stored session/caches `{ bot }` |
@@ -455,6 +458,38 @@ bot.ts ───┬── contact-cache.ts (contacts, LIDs, presence, sender dis
            └── chat-store.ts (chat cache, message patching, call events)
                └── (uses contact-cache.ts and message-processor.ts)
 ```
+
+## When messages stop arriving
+
+The socket can stay "open" and still deliver nothing the account can read, so
+`connection: open` is not evidence. `GET /api/diagnostics` (UI session, or
+`?bot=` for one account) answers the three questions that separate the causes:
+
+```bash
+curl -s -b "wa_ui_session=<token>" http://localhost:3000/api/diagnostics | jq '.bots[] | {
+  connection, pendingUndecrypted, health, authStore, redis, warnings }'
+```
+
+| What the report shows | What it means |
+|-----------------------|---------------|
+| `pendingUndecrypted > 0`, `health.recentUndecryptable[*].reason` = *No session found…* | Envelopes arrive but **we** cannot decrypt them: this device's Signal session/group sender key is missing or out of step. WhatsApp is not withholding anything. |
+| `authStore.preKeys: 0` | Nobody can open a *new* session with this device: messages from senders that have never talked to us (or reinstalled) fail. A reconnect uploads a fresh batch - which is why it helps for a while. |
+| `authStore.sessions` dropped between two reports | The sessions exist and then go: something is deleting/expiring them (see `redis` below, or a purge - check `health.accountPurges`). |
+| `authStore.senderKeys: 0` with `groups > 0` | Group messages will fail for every author until the keys are re-received. |
+| `redis.policy` = `allkeys-lru` / `volatile-*` | **Redis is allowed to delete the account's Signal state on its own.** Set `maxmemory-policy noeviction`: this state cannot be rebuilt, only re-paired by scanning a QR again. |
+| `redis.pressure` near 1 | Redis is full, so writes fail (`noeviction`) or keys get evicted. Media is cached in the same Redis - lower `UI_MEDIA_CACHE_TTL_SECONDS`, or give Redis more `maxmemory`. |
+| `health.accountPurges: 1`, `lastPurgeReason` set | The stored session **and all cached history** were discarded once. Now logged loudly (`PURGING the WhatsApp session`). |
+
+`warnings` states the same conclusions in words, so the report is readable without
+this table. The server logs the audit once at startup, then only on change-worthy
+events: `grep -E "PURGING|session error|redis error|undecryptable message|Signal state in Redis"`.
+
+A purge is deliberate, never casual: a `401` (WhatsApp says the device was unlinked)
+purges at once, while a broken-session `5xx` must repeat `WA_SESSION_ERROR_LIMIT`
+times within `WA_SESSION_ERROR_WINDOW_MS` first. No error *message text* can delete
+credentials on its own any more - a transient stream error used to match
+`/invalid session|bad session/i` and wipe the whole Signal state, after which every
+message stayed undecryptable until the account was paired again.
 
 ## Tests
 ```bash

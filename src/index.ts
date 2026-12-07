@@ -599,6 +599,22 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     return
   }
 
+  // Why a message did not arrive: socket state, decryption failures and the health
+  // of the Redis that holds the Signal keys. Read-only, and cheap enough to poll.
+  if (req.method === 'GET' && url.pathname === '/api/diagnostics') {
+    try {
+      const reports = []
+      for (const [id, bot] of bots) {
+        if (url.searchParams.get('bot') && url.searchParams.get('bot') !== id) continue
+        reports.push({ id, ...(await (bot as any).diagnostics()) })
+      }
+      sendJson(res, 200, { bots: reports })
+    } catch (err: any) {
+      sendJson(res, 500, { error: err.message })
+    }
+    return
+  }
+
   // Link / unlink the WhatsApp device from the UI (the only place: the QR is
   // never printed to the terminal).
   if (req.method === 'POST' && ['/api/connect', '/api/disconnect', '/api/unlink'].includes(url.pathname)) {
