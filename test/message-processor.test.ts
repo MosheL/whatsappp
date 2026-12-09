@@ -545,3 +545,31 @@ test('hdChildParent links a HD copy to its parent, and only for HD dual uploads'
   assert.equal(hdChildParent({ conversation: 'hi' } as any), undefined)
   assert.equal(hdChildParent(undefined), undefined)
 })
+
+// -------- Decrypted edits --------
+
+test('a decrypted edit is read through its editedMessage wrapper', () => {
+  // 7.2.0 emits an edit as `{ editedMessage: { message } }` inside messages.update.
+  // Without peeling that wrapper the patch has no text, so the message is marked
+  // edited while the original text stays on screen.
+  const content: any = { editedMessage: { message: { conversation: 'הטקסט החדש' } } }
+
+  assert.equal(messageType(content), 'conversation')
+  assert.equal(messageText(content), 'הטקסט החדש')
+  const patch = messagePatchFromContent(content)
+  assert.equal(patch.edited, true)
+  assert.equal(patch.text, 'הטקסט החדש')
+})
+
+test('an edit of a media message keeps the replacement media and caption', () => {
+  const content: any = {
+    editedMessage: {
+      message: { imageMessage: { caption: 'כיתוב חדש', mimetype: 'image/jpeg', fileLength: 20 } }
+    }
+  }
+
+  const patch = messagePatchFromContent(content)
+  assert.equal(patch.type, 'imageMessage')
+  assert.equal(patch.text, 'כיתוב חדש')
+  assert.equal(patch.media?.kind, 'image')
+})

@@ -290,6 +290,15 @@ title), under the client names:
 | `disconnected` | **התחבר** | Reopens the socket; an unlinked account gets a fresh QR |
 | any | **בטל קישור** (when linked) | Logs the device out on WhatsApp's side (`remove companion device`) and wipes its stored session + caches |
 
+**בטל קישור** is the one action that deletes the stored conversations. A logout that
+WhatsApp performs by itself (the device was removed from the phone, or the server
+ends the stream) clears the session but **keeps** the conversations: Baileys 7.2.0
+reports a stream error `516` as `loggedOut`, and deleting whole chats for a dropped
+connection is not a reading of that we can defend. The next pairing has to prove it is
+the same account before it inherits the history — see
+`health.historyResets` / `health.lastHistoryResetReason` in the diagnostics, and
+`lastPurgeKeptHistory` for what the last purge did.
+
 These map to `POST /api/connect`, `POST /api/disconnect` and `POST /api/unlink`
 (`{ "bot": "bot1" }`), so the connection can also be driven over HTTP (headless
 setups: call `/api/connect` and read `qr` from `/api/session`).
@@ -508,7 +517,8 @@ curl -s -b "wa_ui_session=<token>" http://localhost:3000/api/diagnostics | jq '.
 | `authStore.senderKeys: 0` with `groups > 0` | Group messages will fail for every author until the keys are re-received. |
 | `redis.policy` = `allkeys-lru` / `volatile-*` | **Redis is allowed to delete the account's Signal state on its own.** Set `maxmemory-policy noeviction`: this state cannot be rebuilt, only re-paired by scanning a QR again. |
 | `redis.pressure` near 1 | Redis is full, so writes fail (`noeviction`) or keys get evicted. Media is cached in the same Redis - lower `UI_MEDIA_CACHE_TTL_SECONDS`, or give Redis more `maxmemory`. |
-| `health.accountPurges: 1`, `lastPurgeReason` set | The stored session **and all cached history** were discarded once. Now logged loudly (`PURGING the WhatsApp session`). |
+| `health.accountPurges: 1`, `lastPurgeReason` set | The stored session was discarded once, and `lastPurgeKeptHistory` says whether the cached history went with it. An automatic logout keeps the history (`lastPurgeKeptHistory: true`); only **בטל קישור** deletes it. The purge is logged loudly (`clearing the WhatsApp session` / `PURGING the WhatsApp session`). |
+| `health.historyResets > 0`, `lastHistoryResetReason` set | Stored history was dropped because the slot paired as a **different** WhatsApp account. History follows the identity that produced it, so one account never inherits another's chats. |
 | `health.socketStalls > 0`, `lastStall` set | The socket was open but stopped answering IQs. Baileys resolves such a query as `undefined`, so the failure surfaced as a `TypeError` (`Cannot destructure property 'content' of '(intermediate value)' as it is undefined`) from inside `sendMessage`/`readMessages`. The bot now recycles the socket itself instead of waiting for a restart: `socketRecycles` counts that. |
 
 `warnings` states the same conclusions in words, so the report is readable without
@@ -523,7 +533,7 @@ throwing), destructured by the library's own privacy-settings fetch - which runs
 `WA_DEFAULT_QUERY_TIMEOUT_MS`**, it can arrive from any call site, and the socket stays
 nominally "open" while every outbound action fails. The bot watches the outbound seams
 (`sendMessage`, `readMessages`, `chatModify`, `groupMetadata`), counts these as
-`health.socketStalls`, and closes the socket so the normal reconnect path restores it
+`health.socketStalls`, and drops the connection so the reconnect path restores it
 within seconds - no restart, and deliberately **no** purge, since the credentials are
 not what broke. Decryption failures are excluded from this: they are not a dead socket
 and reconnecting would only lose the retry.

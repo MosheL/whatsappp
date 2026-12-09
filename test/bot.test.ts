@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { proto } from '@whiskeysockets/baileys'
 import sharp from 'sharp'
-import { Bot, linkPreviewUrlFromText } from '../src/bot.ts'
+import { Bot, linkPreviewUrlFromText, retryMessageContent } from '../src/bot.ts'
 import { MESSAGE_EDIT_WINDOW_MS } from '../src/message-utils.ts'
 import { messageLocation } from '../src/message-processor.ts'
 
@@ -641,7 +641,10 @@ test('purges all in-memory account data on unlink', async () => {
     state: { creds: { oldAccountValue: true } },
     events: { emit: () => {} },
     id: 'account',
-    qr: 'qr'
+    qr: 'qr',
+    // The helpers are real: this asserts what a full purge clears.
+    deleteStoredHistory: () => (Bot.prototype as any).deleteStoredHistory.call(fakeBot),
+    clearHistoryInMemory: () => (Bot.prototype as any).clearHistoryInMemory.call(fakeBot)
   }
 
   await Bot.prototype.purgeAccountData.call(fakeBot, 'test-reason')
@@ -1683,7 +1686,7 @@ function lifecycleBot(overrides: Record<string, any> = {}) {
     async startSock() { calls.push('startSock') },
     async purgeAccountData() { calls.push('purge') },
     sock: {
-      end: async () => { calls.push('end') },
+      destroy: async () => { calls.push('destroy') },
       logout: async () => { calls.push('logout') }
     }
   }, overrides)
@@ -1694,7 +1697,7 @@ test('disconnect stops the socket, keeps the session and persists the choice', a
   const { bot, calls, saved, events } = lifecycleBot()
   const status = await Bot.prototype.disconnect.call(bot)
 
-  assert.deepEqual(calls, ['end'])
+  assert.deepEqual(calls, ['destroy'])
   assert.equal(status.connection, 'disconnected')
   assert.equal(bot.enabled, false)
   assert.equal(bot.qr, '')
@@ -1732,7 +1735,7 @@ test('unlink logs the device out, purges the session and saves nothing for later
   const status = await Bot.prototype.unlink.call(bot)
   // logout removes the companion device; purge wipes creds + cached chats;
   // the disabled flag is persisted only after the purge (which deletes ui:* keys).
-  assert.deepEqual(calls, ['logout', 'end', 'purge'])
+  assert.deepEqual(calls, ['logout', 'destroy', 'purge'])
   assert.deepEqual(saved, ['ui:auth:connection-enabled=0'])
   assert.equal(status.connection, 'disconnected')
   assert.equal(bot.enabled, false)
@@ -1743,11 +1746,11 @@ test('unlink still clears the session when the socket logout throws', async () =
   const { bot, calls, saved } = lifecycleBot({
     sock: {
       logout: async () => { calls.push('logout'); throw new Error('socket closed') },
-      end: async () => { calls.push('end') }
+      destroy: async () => { calls.push('destroy') }
     }
   })
   const status = await Bot.prototype.unlink.call(bot)
-  assert.deepEqual(calls, ['logout', 'end', 'purge'])
+  assert.deepEqual(calls, ['logout', 'destroy', 'purge'])
   assert.deepEqual(saved, ['ui:auth:connection-enabled=0'])
   assert.equal(status.connection, 'disconnected')
 })
@@ -1786,6 +1789,9 @@ function botHealth() {
     accountPurges: 0,
     lastPurgeReason: '',
     lastPurgeAt: 0,
+    lastPurgeKeptHistory: false,
+    historyResets: 0,
+    lastHistoryResetReason: '',
     redisErrors: 0,
     lastRedisError: '',
     lastRedisErrorAt: 0,
@@ -2006,7 +2012,7 @@ test('diagnostics degrades instead of throwing when Redis refuses the read', asy
 // TypeError from inside Baileys, long after the connection looked healthy.
 
 function stallBot(overrides: Record<string, any> = {}) {
-  const ended: any[] = []
+  const closed: any[] = []
   const bot: any = Object.assign(Object.create(Bot.prototype), {
     label: 'test',
     authKey: 'auth',
@@ -2018,15 +2024,17 @@ function stallBot(overrides: Record<string, any> = {}) {
     socketRecycling: false,
     sock: {
       sendMessage: async () => ({ key: { id: 'sent' } }),
-      end: async (error: any) => { ended.push(error) }
+      // `disconnect()` keeps the socket object for the close handler to reconnect;
+      // `end()` would destroy it (and the events it had buffered).
+      disconnect: async (error: any) => { closed.push(error) }
     },
     ...overrides
   })
-  return { bot, ended }
+  return { bot, closed }
 }
 
 test('a timed-out IQ recycles the wedged socket instead of waiting for a restart', async () => {
-  const { bot, ended } = stallBot()
+  const { bot, closed } = stallBot()
 
   const recognised = await Bot.prototype.noteSocketStall.call(bot, 'sendMessage',
     new TypeError("Cannot destructure property 'content' of '(intermediate value)' as it is undefined."))
@@ -2036,23 +2044,23 @@ test('a timed-out IQ recycles the wedged socket instead of waiting for a restart
   assert.equal(bot.health.socketRecycles, 1)
   assert.equal(bot.health.lastStall.operation, 'sendMessage')
   assert.match(bot.health.lastStall.reason, /content/)
-  assert.equal(ended.length, 1, 'the socket is closed so the close handler reconnects')
-  assert.match(String(ended[0]?.message), /socket stalled/)
+  assert.equal(closed.length, 1, 'the socket is closed so the close handler reconnects')
+  assert.match(String(closed[0]?.message), /socket stalled/)
   // Credentials are the one thing known to be healthy - a recover must not purge them.
   assert.equal(bot.enabled, true)
   assert.equal(bot.reconnectAttempts, 0, 'recovery starts the backoff from the bottom')
 })
 
 test('a decryption failure is not a stall: no reconnect, no counter', async () => {
-  const { bot, ended } = stallBot()
+  const { bot, closed } = stallBot()
   const recognised = await Bot.prototype.noteSocketStall.call(bot, 'sendMessage', new Error('No session found to decrypt message'))
   assert.equal(recognised, false)
   assert.equal(bot.health.socketStalls, 0)
-  assert.equal(ended.length, 0, 'reconnecting cannot fix a missing key and would lose the queue')
+  assert.equal(closed.length, 0, 'reconnecting cannot fix a missing key and would lose the queue')
 })
 
 test('recycling is rate-limited so a dead network does not rebuild the socket in a loop', async () => {
-  const { bot, ended } = stallBot()
+  const { bot, closed } = stallBot()
   const stall = () => new TypeError("Cannot destructure property 'content' of '(intermediate value)' as it is undefined.")
 
   await Bot.prototype.noteSocketStall.call(bot, 'sendMessage', stall())
@@ -2060,19 +2068,19 @@ test('recycling is rate-limited so a dead network does not rebuild the socket in
   await Bot.prototype.noteSocketStall.call(bot, 'chatModify', stall())
 
   assert.equal(bot.health.socketStalls, 3, 'every failure is counted')
-  assert.equal(ended.length, 1, 'but only one reconnect is started inside the cooldown')
+  assert.equal(closed.length, 1, 'but only one reconnect is started inside the cooldown')
 })
 
 test('an unlinked or disconnected bot is never recycled by a stall', async () => {
-  const { bot, ended } = stallBot({ enabled: false })
+  const { bot, closed } = stallBot({ enabled: false })
   const stall = new Error('Timed Out')
   await Bot.prototype.noteSocketStall.call(bot, 'sendMessage', stall)
   assert.equal(bot.health.socketStalls, 1)
-  assert.equal(ended.length, 0, 'the UI asked for it to stay down')
+  assert.equal(closed.length, 0, 'the UI asked for it to stay down')
 
   const bare = stallBot({ sock: undefined })
   await Bot.prototype.noteSocketStall.call(bare.bot, 'sendMessage', stall)
-  assert.equal(bare.ended.length, 0)
+  assert.equal(bare.closed.length, 0)
 })
 
 test('guardSocketMethod rethrows and reports, leaving the healthy path untouched', async () => {
@@ -2335,4 +2343,206 @@ test('an unreadable upload is rejected before anything is sent to WhatsApp', asy
 
   await assert.rejects(() => Bot.prototype.setGroupPhoto.call(fakeBot, 'group@g.us', Buffer.from('not an image')), /לא ניתן לקרוא את התמונה/)
   assert.equal(called, false)
+})
+
+// -------- Managed socket lifecycle --------
+
+test('reconnects the socket it already has instead of building a new one', async () => {
+  const calls: string[] = []
+  const fakeBot: any = Object.assign(Object.create(Bot.prototype), {
+    label: 'test',
+    enabled: true,
+    sockStarting: false,
+    rebuildSock: false,
+    sock: { connect: async () => { calls.push('connect') } },
+    openSock: async () => { calls.push('openSock') }
+  })
+
+  await Bot.prototype.startSock.call(fakeBot)
+  await new Promise(resolve => setImmediate(resolve))
+
+  assert.deepEqual(calls, ['connect'], 'the socket keeps its listeners, caches and buffered events')
+  assert.equal(fakeBot.sockStarting, false)
+})
+
+test('a 405 repair releases the socket so the next one announces the newer version', async () => {
+  const calls: string[] = []
+  const fakeBot: any = {
+    label: 'test',
+    enabled: true,
+    sockStarting: false,
+    rebuildSock: true,
+    sock: { destroy: async () => { calls.push('destroy') } },
+    openSock: async () => { calls.push('openSock') }
+  }
+
+  await Bot.prototype.startSock.call(fakeBot)
+
+  assert.deepEqual(calls, ['destroy', 'openSock'])
+  assert.equal(fakeBot.sock, undefined)
+  assert.equal(fakeBot.rebuildSock, false, 'one rebuild per escalation, not every attempt')
+})
+
+test('a UI disconnect keeps the bot down instead of reconnecting', async () => {
+  const fakeBot: any = { label: 'test', enabled: false, sockStarting: false, rebuildSock: false, sock: { connect: async () => assert.fail('must not connect') } }
+  await Bot.prototype.startSock.call(fakeBot)
+  assert.equal(fakeBot.sockStarting, false)
+})
+
+// -------- History scoped to the WhatsApp identity --------
+
+test('an automatic logout clears the session but keeps the stored conversations', async () => {
+  const deleted: string[] = []
+  const patterns: string[] = []
+  const events: any[] = []
+  const fakeBot: any = {
+    authKey: 'auth',
+    health: botHealth(),
+    redis: {
+      scan: async (_cursor: string, _match: string, pattern: string) => { patterns.push(pattern); return ['0', []] },
+      del: async (key: string) => { deleted.push(key); return 1 },
+      unlink: async () => 0
+    },
+    chats: new Map([['chat@s.whatsapp.net', {}]]),
+    messages: new Map([['chat@s.whatsapp.net', [{ id: 'm1' }]]]),
+    contacts: new Map(),
+    lidToPhone: new Map(),
+    healedGroups: new Map(),
+    pendingChatSettings: new Map(),
+    transcriptionCache: new Map(),
+    linkPreviewCache: new Map(),
+    callPeers: new Map(),
+    avatarLoads: new Map(),
+    avatarFailures: new Map(),
+    avatarQueue: [],
+    avatarActive: 0,
+    state: { creds: { oldValue: true } },
+    events: { emit: (_name: string, payload: any) => events.push(payload) },
+    id: 'account',
+    qr: 'qr',
+    deleteStoredHistory: () => (Bot.prototype as any).deleteStoredHistory.call(fakeBot),
+    clearHistoryInMemory: () => (Bot.prototype as any).clearHistoryInMemory.call(fakeBot)
+  }
+
+  await Bot.prototype.purgeAccountData.call(fakeBot, 'whatsapp-unlinked (401)', { keepHistory: true })
+
+  assert.deepEqual(deleted, ['auth:auth'], 'the credentials go: this device has to pair again')
+  assert.deepEqual(patterns, [], 'no stored conversation key is touched')
+  assert.equal(fakeBot.chats.size, 1)
+  assert.equal(fakeBot.messages.get('chat@s.whatsapp.net').length, 1)
+  assert.deepEqual(events, [], 'the UI keeps showing the conversations it still has')
+  assert.equal(fakeBot.health.lastPurgeKeptHistory, true)
+  assert.equal(fakeBot.health.lastPurgeReason, 'whatsapp-unlinked (401)')
+  assert.equal(fakeBot.state.creds.oldValue, undefined, 'the Signal state is reset either way')
+  assert.ok(fakeBot.state.creds.noiseKey)
+})
+
+function ownerBot(storedOwner: string | null) {
+  const patterns: string[] = []
+  const writes: string[] = []
+  const events: any[] = []
+  const bot: any = {
+    authKey: 'auth',
+    label: 'test',
+    health: botHealth(),
+    redis: {
+      get: async (key: string) => (key === 'ui:auth:history-owner' ? storedOwner : null),
+      set: async (key: string, value: string) => { writes.push(`${key}=${value}`); return 'OK' },
+      scan: async (_cursor: string, _match: string, pattern: string) => { patterns.push(pattern); return ['0', []] },
+      unlink: async () => 0
+    },
+    chats: new Map([['chat@s.whatsapp.net', {}]]),
+    messages: new Map([['chat@s.whatsapp.net', [{ id: 'm1' }]]]),
+    contacts: new Map(),
+    lidToPhone: new Map(),
+    healedGroups: new Map(),
+    pendingChatSettings: new Map(),
+    transcriptionCache: new Map(),
+    linkPreviewCache: new Map(),
+    callPeers: new Map(),
+    avatarLoads: new Map(),
+    avatarFailures: new Map(),
+    avatarQueue: [],
+    avatarActive: 0,
+    events: { emit: (_name: string, payload: any) => events.push(payload) },
+    connectionEnabledKey: 'ui:auth:connection-enabled',
+    historyOwnerKey: 'ui:auth:history-owner',
+    deleteStoredHistory: () => (Bot.prototype as any).deleteStoredHistory.call(bot),
+    clearHistoryInMemory: () => (Bot.prototype as any).clearHistoryInMemory.call(bot)
+  }
+  return { bot, patterns, writes, events }
+}
+
+test('history kept through a logout survives when the same account pairs again', async () => {
+  const { bot, patterns, writes, events } = ownerBot('972501234567')
+
+  await Bot.prototype.adoptHistoryOwner.call(bot, '972501234567:12@s.whatsapp.net')
+
+  assert.deepEqual(patterns, [], 'nothing is deleted')
+  assert.deepEqual(writes, [], 'the owner is unchanged')
+  assert.deepEqual(events, [])
+  assert.equal(bot.messages.get('chat@s.whatsapp.net').length, 1)
+})
+
+test('stored history is dropped when a different account pairs on the same slot', async () => {
+  const { bot, patterns, writes, events } = ownerBot('972501234567')
+
+  await Bot.prototype.adoptHistoryOwner.call(bot, '972509999999:3@s.whatsapp.net')
+
+  assert.deepEqual(patterns, ['ui:auth:*'], 'one account never reads another account\'s chats')
+  assert.equal(bot.chats.size, 0)
+  assert.equal(bot.messages.get('chat@s.whatsapp.net'), undefined)
+  assert.deepEqual(writes, ['ui:auth:history-owner=972509999999'])
+  assert.equal(events[0].type, 'account-purged')
+  assert.equal(bot.health.historyResets, 1)
+  assert.match(bot.health.lastHistoryResetReason, /972501234567/)
+})
+
+test('a first pairing with no recorded owner adopts the history it finds', async () => {
+  const { bot, patterns, writes } = ownerBot(null)
+
+  await Bot.prototype.adoptHistoryOwner.call(bot, '972509999999:3@s.whatsapp.net')
+
+  assert.deepEqual(patterns, [], 'a store written before this bookkeeping is not evidence of another account')
+  assert.deepEqual(writes, ['ui:auth:history-owner=972509999999'])
+  assert.equal(bot.messages.get('chat@s.whatsapp.net').length, 1)
+})
+
+// -------- Retry receipts --------
+
+test('answers a retry receipt from the store, only for what this account sent', () => {
+  const raw = { key: { id: 'm1', remoteJid: 'chat@s.whatsapp.net', fromMe: true }, message: { conversation: 'hello' } }
+  const stored: any = { id: 'm1', fromMe: true, raw }
+
+  assert.deepEqual(retryMessageContent(stored, { id: 'm1', fromMe: true }), raw.message)
+  // A key that says the message came in must not be answered with our copy of it:
+  // re-sending it would deliver someone else's message as ours.
+  assert.equal(retryMessageContent(stored, { id: 'm1', fromMe: false }), undefined)
+  assert.equal(retryMessageContent({ ...stored, fromMe: false }, { id: 'm1', fromMe: true }), undefined)
+  // Nothing stored, or stored without the original payload, cannot be re-sent.
+  assert.equal(retryMessageContent(undefined, { id: 'm1', fromMe: true }), undefined)
+  assert.equal(retryMessageContent({ id: 'm1', fromMe: true } as any, { id: 'm1', fromMe: true }), undefined)
+})
+
+test('stores a whole batch before transcribing any voice note in it', async () => {
+  const order: string[] = []
+  const fakeBot: any = {
+    label: 'test',
+    processFullHistoryResponse: () => {},
+    recordBaileysMessage: (m: any) => order.push('record:' + m.key.id),
+    handleAudioTranscription: async (m: any) => { order.push('transcribe:' + m.key.id) }
+  }
+
+  const batch: any[] = [
+    { key: { id: 'voice' }, message: { audioMessage: { ptt: true } } },
+    { key: { id: 'text' }, message: { conversation: 'after the voice note' } },
+    { key: { id: 'undecrypted' }, message: undefined }
+  ]
+
+  await Bot.prototype.handleUpsertBatch.call(fakeBot, batch, 'notify')
+
+  assert.deepEqual(order, [
+    'record:voice', 'record:text', 'record:undecrypted',
+    'transcribe:voice', 'transcribe:text'
+  ], 'a slow transcription cannot hold the rest of an acknowledged batch out of the store')
 })

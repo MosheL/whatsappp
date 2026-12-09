@@ -23,8 +23,18 @@ export function getMessageContent(message: WAMessageContent | null | undefined):
     // real content sits one level down, so without peeling it the message has no
     // text/media and lands in the "unsupported" placeholder.
     message?.associatedChildMessage?.message ||
+    // A decrypted edit arrives as `{ editedMessage: { message } }` (see the
+    // messages.update handler): the replacement content is one level down, so
+    // without peeling it an edit has no text and the message keeps the old one.
+    message?.editedMessage?.message ||
     message
   return content === message ? content : getMessageContent(content)
+}
+
+/** The replacement content of a decrypted edit; anything else is returned as is. */
+export function unwrapEditedMessage(message: WAMessageContent | null | undefined): WAMessageContent | null | undefined {
+  const edited = message?.editedMessage?.message
+  return edited ? unwrapEditedMessage(edited) : message
 }
 
 export function unwrapMessageForMedia(msg: WAMessage): WAMessage {

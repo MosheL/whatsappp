@@ -60,9 +60,11 @@ import {
   messageAlbum,
   albumPreviewLabel,
   hdChildParent,
+  unwrapEditedMessage,
   phoneFromVcard
 } from './message-processor.ts'
 import { MessageStore } from './message-store.ts'
+import { listKeyStoreIds } from './auth-key-ids.ts'
 import { mergeMessagePatch, messageStatusRank, isMessageEditable } from './message-utils.ts'
 import { prepareAudioUpload } from './audio-convert.ts'
 import { authStoreWarnings, classifyAuthFields, describeWarnings, parseRedisInfo, readRedisMemory, type AuthStoreSummary, type RedisMemory } from './redis-health.ts'
@@ -201,6 +203,18 @@ export function linkPreviewUrlFromText(text: string): { matchedText: string, fet
   }
 }
 
+/**
+ * The content to re-send when a recipient asks for a message again (a retry receipt).
+ * Baileys keeps only a small in-memory send cache, so anything older has to come from
+ * our store - and only if this account sent it: answering with a message that arrived
+ * from someone else would make the bot re-send it as its own.
+ */
+export function retryMessageContent(stored: UiMessage | undefined, key: WAMessageKey): WAMessageContent | undefined {
+  if (!stored?.raw?.message) return undefined
+  if (Boolean(stored.fromMe) !== Boolean(key.fromMe)) return undefined
+  return stored.raw.message
+}
+
 function publicLinkPreview(preview: Awaited<ReturnType<typeof getUrlInfo>>): LinkPreviewData | undefined {
   if (!preview) return undefined
   return {
@@ -316,10 +330,14 @@ export class Bot {
   groupMetadataCacheKey: (jid: string) => string
   chatSettingsSyncKey: string
   connectionEnabledKey: string
+  /** Redis key naming the WhatsApp identity whose conversations are stored here. */
+  historyOwnerKey: string
   currentWait: NodeJS.Timeout | undefined
   disconnectTime = 0
   reconnectAttempts = 0
   sockStarting = false
+  /** Set when the next attempt needs a new socket (a 405 repair changes the announced WA version). */
+  rebuildSock = false
   statusTimer: NodeJS.Timeout | undefined
   transcriptionCache: Map<string, string>
   linkPreviewCache: Map<string, { expiresAt: number, promise: Promise<WAUrlInfo | undefined> }>
@@ -342,10 +360,15 @@ export class Bot {
     undecryptable: 0,
     /** Of those, how many were later recovered by a retried copy. */
     recovered: 0,
-    /** Account data purges - each one costs a QR scan and all stored history. */
+    /** Account data purges - each one costs a QR scan. */
     accountPurges: 0,
     lastPurgeReason: '',
     lastPurgeAt: 0,
+    /** False when that purge also deleted the stored conversations. */
+    lastPurgeKeptHistory: false,
+    /** Stored history dropped because a different WhatsApp identity paired next. */
+    historyResets: 0,
+    lastHistoryResetReason: '',
     /** Redis client errors (connection lost, OOM on write, ACL denial). */
     redisErrors: 0,
     lastRedisError: '',
@@ -409,6 +432,7 @@ export class Bot {
     this.groupMetadataCacheKey = (jid: string) => `ui:${authKey}:group-metadata-fetched:${jid}`
     this.chatSettingsSyncKey = `ui:${authKey}:chat-settings-sync-at:archive-v1`
     this.connectionEnabledKey = `ui:${authKey}:connection-enabled`
+    this.historyOwnerKey = `ui:${authKey}:history-owner`
 
     this.chatStoreSocket = { current: null }
 
@@ -858,18 +882,51 @@ export class Bot {
     return { ok: true, forceSnapshot }
   }
 
-  async purgeAccountData(reason = 'manual') {
+  /**
+   * Drop the WhatsApp session. Credentials always go - after a logout or a broken
+   * session the device has to pair again. The stored conversations go only when the
+   * caller asks for it: 7.2.0 maps a server-side stream error 516 to `loggedOut`, and
+   * treating that as "this account is gone" deleted whole conversations for what was
+   * a dropped connection. History is only dropped on an explicit action here.
+   */
+  async purgeAccountData(reason = 'manual', options: { keepHistory?: boolean } = {}) {
+    const keepHistory = options.keepHistory === true
     this.health.accountPurges += 1
     this.health.lastPurgeReason = reason
     this.health.lastPurgeAt = Date.now()
-    console.warn(`${this.label}: PURGING the WhatsApp session and its cached history`, { reason, purges: this.health.accountPurges })
-    await Promise.all([
-      deleteHSetKeys({ redis: this.redis, sessionId: this.authKey, logger: console.log }),
-      // Keep the UI's connect/disconnect preference: it belongs to the operator,
-      // not to the account, and must survive a logout/link cycle (and the purge
-      // running from the socket-close handler in parallel with unlink()).
-      deleteRedisPattern(this.redis, `ui:${this.authKey}:*`, this.connectionEnabledKey)
-    ])
+    this.health.lastPurgeKeptHistory = keepHistory
+    console.warn(`${this.label}: ${keepHistory ? 'clearing the WhatsApp session' : 'PURGING the WhatsApp session and its cached history'}`, {
+      reason,
+      purges: this.health.accountPurges,
+      keptHistory: keepHistory
+    })
+    const work: Array<Promise<unknown>> = [
+      deleteHSetKeys({ redis: this.redis, sessionId: this.authKey, logger: console.log })
+    ]
+    if (!keepHistory) work.push(this.deleteStoredHistory())
+    await Promise.all(work)
+    if (!keepHistory) {
+      this.clearHistoryInMemory()
+      // Tell the UI to drop what it shows. With history kept the conversations are
+      // still there and should stay on screen - a re-pair brings them back.
+      this.events?.emit('event', { type: 'account-purged', bot: this.authKey })
+    }
+    const freshCreds = initAuthCreds()
+    for (const key of Object.keys(this.state.creds || {})) delete this.state.creds[key]
+    Object.assign(this.state.creds, freshCreds)
+    this.id = ''
+    this.qr = ''
+  }
+
+  /** The stored conversations, and everything derived from them. */
+  private async deleteStoredHistory() {
+    // Keep the UI's connect/disconnect preference: it belongs to the operator, not to
+    // the account, and must survive a logout/link cycle (and a purge running from the
+    // socket-close handler in parallel with unlink()).
+    await deleteRedisPattern(this.redis, `ui:${this.authKey}:*`, this.connectionEnabledKey)
+  }
+
+  private clearHistoryInMemory() {
     this.chats.clear()
     this.messages.clear()
     this.contacts.clear()
@@ -883,12 +940,44 @@ export class Bot {
     this.avatarFailures.clear()
     this.avatarQueue = []
     this.avatarActive = 0
-    const freshCreds = initAuthCreds()
-    for (const key of Object.keys(this.state.creds || {})) delete this.state.creds[key]
-    Object.assign(this.state.creds, freshCreds)
-    this.id = ''
-    this.qr = ''
-    this.events?.emit('event', { type: 'account-purged', bot: this.authKey })
+  }
+
+  /**
+   * Stored conversations belong to the WhatsApp identity that produced them. An
+   * automatic logout keeps them, so the next pairing has to prove it is the same
+   * account before inheriting them - otherwise one account would read another's
+   * chats. Called on every open, when the identity is known.
+   */
+  async adoptHistoryOwner(accountId: string | undefined) {
+    const owner = String(accountId || '').split(':')[0].split('@')[0]
+    if (!owner) return
+    let stored: string | null = null
+    try {
+      stored = await this.redis.get(this.historyOwnerKey)
+    } catch (error: any) {
+      console.error(`${this.label}: failed reading the stored history owner`, error?.message || error)
+      return
+    }
+    if (stored && stored !== owner) {
+      this.health.historyResets += 1
+      this.health.lastHistoryResetReason = `history belonged to ${stored}, this device pairs as ${owner}`
+      console.warn(`${this.label}: dropping stored history - it belongs to another WhatsApp account`, {
+        stored,
+        owner,
+        resets: this.health.historyResets
+      })
+      try {
+        await this.deleteStoredHistory()
+      } catch (error: any) {
+        console.error(`${this.label}: failed dropping another account's history`, error?.message || error)
+      }
+      this.clearHistoryInMemory()
+      this.events?.emit('event', { type: 'account-purged', bot: this.authKey })
+    }
+    if (stored !== owner) {
+      await this.redis.set(this.historyOwnerKey, owner).catch((error: any) =>
+        console.error(`${this.label}: failed storing the history owner`, error?.message || error))
+    }
   }
 
   async markRead(jid: string) {
@@ -2745,7 +2834,9 @@ export class Bot {
     this.emitStatus()
     await this.persistEnabled()
     if (!sock) return this.status()
-    try { await sock.end(undefined) } catch (error: any) {
+    // `destroy()` releases the socket for good, but first closes the connection the
+    // way `disconnect()` does - which flushes what was buffered instead of dropping it.
+    try { await sock.destroy() } catch (error: any) {
       console.error(`${this.label}: failed closing socket`, error?.message || error)
     }
     return this.status()
@@ -2771,9 +2862,11 @@ export class Bot {
         .then(() => sock.logout('logged out from the web UI'))
         .catch((error: any) => console.error(`${this.label}: logout request failed`, error?.message || error))
       await Promise.race([logout, new Promise(resolve => setTimeout(resolve, LOGOUT_TIMEOUT_MS).unref())])
-      try { await sock.end(undefined) } catch {}
+      try { await sock.destroy() } catch {}
     }
-    await this.purgeAccountData()
+    // An explicit unlink is the one action that deletes the conversations with the
+    // session: the device is gone and the next pairing may be a different account.
+    await this.purgeAccountData('unlinked from the UI')
     // Persist after the purge: it wipes every `ui:<authKey>:*` key.
     await this.persistEnabled()
     this.connection = 'disconnected'
@@ -2852,7 +2945,11 @@ export class Bot {
   private lastSocketRecycleAt = 0
   private socketRecycling = false
 
-  /** Close the wedged socket; the regular close handler reconnects with fresh state. */
+  /**
+   * Drop the wedged connection but keep the socket: `closeConnection` flushes what
+   * was buffered, and the close handler reconnects this same object with fresh
+   * handshake keys.
+   */
   async recycleStalledSocket(reason: string) {
     if (this.socketRecycling || !this.enabled || !this.sock) return false
     if (Date.now() - this.lastSocketRecycleAt < SOCKET_RECYCLE_COOLDOWN_MS) return false
@@ -2863,7 +2960,7 @@ export class Bot {
     // Start the backoff from the bottom: this is a recovery, not a failure streak.
     this.reconnectAttempts = 0
     try {
-      await sock.end(new Error(`socket stalled: ${reason}`))
+      await sock.disconnect(new Error(`socket stalled: ${reason}`))
       return true
     } catch (error: any) {
       console.error(`${this.label}: failed recycling the stalled socket`, error?.message || error)
@@ -2885,6 +2982,23 @@ export class Bot {
     }
     this.sockStarting = true
     try {
+      if (this.rebuildSock) {
+        // A 405 repair announced a newer WA Web revision, and the revision is baked
+        // into a socket when it is created: release this one so the next is built with
+        // the escalated version. This is the only close that needs a new socket.
+        this.rebuildSock = false
+        const stale = this.sock
+        this.sock = undefined
+        if (stale) await stale.destroy().catch((error: any) => console.error(`${this.label}: failed releasing the stale socket`, error?.message || error))
+      }
+      const sock = this.sock
+      if (sock) {
+        // The socket survives a close on this lifecycle, so reconnecting it keeps its
+        // listeners, caches and event emitter - and with them the events that were
+        // buffered when the connection dropped mid-catch-up.
+        this.reconnectSock(sock)
+        return
+      }
       await this.openSock()
     } catch (error: any) {
       console.error(`${this.label}: failed opening socket`, error?.message || error)
@@ -2892,6 +3006,18 @@ export class Bot {
     } finally {
       this.sockStarting = false
     }
+  }
+
+  /**
+   * Open (or re-open) the connection on the socket we already have. `connect()`
+   * rejects when the connection it opened ends, which on this lifecycle happens on
+   * every close - the close handler already owns the next attempt, so the rejection
+   * is dropped instead of being retried here (that would race it).
+   */
+  private reconnectSock(sock: any) {
+    Promise.resolve()
+      .then(() => sock.connect())
+      .catch(() => {})
   }
 
   private async openSock() {
@@ -2903,7 +3029,26 @@ export class Bot {
       defaultQueryTimeoutMs: WA_DEFAULT_QUERY_TIMEOUT_MS,
       shouldIgnoreJid: jid => shouldIgnoreChatJid(jid),
       shouldSyncHistoryMessage: () => true,
-      syncFullHistory
+      syncFullHistory,
+      // Managed lifecycle: nothing connects until `connect()` is called at the end of
+      // this method, so every listener below is in place before the first byte arrives.
+      // It also keeps a close from destroying the socket: the default lifecycle answers
+      // every close with `end()`, which tears the event emitter down *without* flushing
+      // the events buffered during an interrupted catch-up - messages WhatsApp had
+      // already delivered to us were dropped before any handler saw them.
+      autoConnect: false,
+      // We schedule reconnects ourselves (backoff, 405 escalation, session-error
+      // streaks) on this same socket; letting Baileys do it too would race that.
+      reconnect: false as const,
+      // Retry receipts ask us to re-send a message that already left the socket's
+      // small in-memory send cache. Answer from the store - but only with what this
+      // account sent: a retry receipt must never re-send a message it received.
+      getMessage: async (key: WAMessageKey) => {
+        const jid = this.contactCache.keyRemoteJid(key)
+        if (!jid || !key.id) return undefined
+        const stored = await this.messageStore.getStoredMessage(jid, key.id).catch(() => undefined)
+        return retryMessageContent(stored, key)
+      }
     })
 
     this.sock = sock
@@ -2929,6 +3074,9 @@ export class Bot {
       if (connection === 'open') {
         if (sock !== this.sock) return
         this.id = sock.user?.id || this.id
+        // Before anything is written under this identity: it may be a different account.
+        this.adoptHistoryOwner(sock.user?.id).catch(err =>
+          console.error(`${this.label}: history owner check failed`, err?.message || err))
         this.connection = 'open'
         this.qr = ''
         this.reconnectAttempts = 0
@@ -2991,7 +3139,9 @@ export class Bot {
           /invalid session|bad session|multi.?device.*mismatch/i.test(String(err?.message || err))
         )
 
-        try { sock?.end?.() } catch {}
+        // Note there is no `sock.end()` here: on the managed lifecycle the socket is
+        // reusable, and ending it would destroy the emitter (dropping buffered events)
+        // instead of letting the close handler reconnect it.
 
         let shouldLogout = unlinked
         if (sessionLooksBroken) {
@@ -3011,7 +3161,11 @@ export class Bot {
         if (shouldLogout) {
           this.sessionErrorTimes = []
           try {
-            await this.purgeAccountData(unlinked ? 'whatsapp-unlinked (401)' : 'repeated session errors')
+            // Credentials only: the conversations are not the session's to delete. An
+            // automatic logout - including the 516 stream error that 7.2.0 reports as
+            // `loggedOut` - keeps them, and the history owner decides on the next open
+            // whether they belong to the account that pairs.
+            await this.purgeAccountData(unlinked ? 'whatsapp-unlinked (401)' : 'repeated session errors', { keepHistory: true })
           } catch (purgeError: any) {
             console.error(`${this.label}: failed purging unlinked account data`, purgeError.message)
           }
@@ -3034,6 +3188,9 @@ export class Bot {
           delay = RECONNECT_BASE_DELAY_MS
         } else if (Number(status) === 405 || Number(status) === 403) {
           const escalated = Number(status) === 405 ? await escalateWaVersion(version) : undefined
+          // Announcing a newer revision needs a socket built with it, so this close
+          // rebuilds instead of reconnecting in place.
+          this.rebuildSock = Boolean(escalated)
           delay = escalated
             ? RECONNECT_ESCALATED_DELAY_MS
             : Math.min(RECONNECT_REFUSED_MAX_DELAY_MS, RECONNECT_BASE_DELAY_MS * 2 ** (this.reconnectAttempts - 1))
@@ -3110,8 +3267,12 @@ export class Bot {
           delete (patch as any).messageStubType
         }
         if ((item.update as any)?.message) {
-          replacementMessage = { key: { ...item.key, remoteJid: jid }, message: (item.update as any).message, messageTimestamp: (item.update as any).messageTimestamp || Date.now() } as WAMessage
-          Object.assign(patch, messagePatchFromContent((item.update as any).message))
+          // A decrypted edit arrives as `{ editedMessage: { message } }`; without
+          // unwrapping it the patch carries no text, so the message is marked edited
+          // while the original text stays on screen.
+          const updatedContent = unwrapEditedMessage((item.update as any).message)
+          replacementMessage = { key: { ...item.key, remoteJid: jid }, message: updatedContent, messageTimestamp: (item.update as any).messageTimestamp || Date.now() } as WAMessage
+          Object.assign(patch, messagePatchFromContent(updatedContent))
           delete (patch as any).message
         }
         if (replacementMessage) {
@@ -3283,15 +3444,33 @@ export class Bot {
       this.contactCache.processPresenceData(chat, presencesResolved)
     })
 
-    sock.ev.on('messages.upsert', async ({ messages, type }) => {
-      for (const m of messages) {
-        this.processFullHistoryResponse(m)
-        this.recordBaileysMessage(m, { countUnread: type === 'notify' })
-        // An undecryptable stub has no content to transcribe; its retry will.
-        if (!m.message) continue
-        try { await this.handleAudioTranscription(m) } catch {}
-      }
+    sock.ev.on('messages.upsert', ({ messages, type }) => {
+      this.handleUpsertBatch(messages, type).catch(err =>
+        console.error(`${this.label}: failed handling an incoming batch`, err?.message || err))
     })
+
+    // Every listener is registered, so no connection event or message can arrive
+    // before there is a handler for it. Only now does the socket connect.
+    this.reconnectSock(sock)
+  }
+
+  /**
+   * Store a whole incoming batch before doing anything slow with it. Transcription
+   * downloads media and posts a reply, so doing it per message inside the loop held
+   * every later message of an acknowledged batch out of the store until it finished -
+   * and a restart during that wait lost the tail of the batch.
+   */
+  async handleUpsertBatch(messages: WAMessage[], type: string) {
+    const withContent: WAMessage[] = []
+    for (const m of messages) {
+      this.processFullHistoryResponse(m)
+      this.recordBaileysMessage(m, { countUnread: type === 'notify' })
+      // An undecryptable stub has no content to transcribe; its retry will.
+      if (m.message) withContent.push(m)
+    }
+    for (const m of withContent) {
+      try { await this.handleAudioTranscription(m) } catch {}
+    }
   }
 
   /**
@@ -3488,6 +3667,10 @@ export class Bot {
 
 export async function createBot(authKey: string, label: string, botId = '') {
   const { state, saveCreds, redis } = await useRedisAuthStateWithHSet(redisOptions, authKey, console.log)
+  // The adapter stores the whole key store in one hash and cannot enumerate it, so
+  // Baileys could only delete the message secrets it still had in memory when a chat
+  // was cleared - the persisted ones stayed in Redis for good.
+  state.keys.listIds = (type: string) => listKeyStoreIds(redis, `${authKey}:auth`, type)
 
   const bot = new Bot(authKey, label, state, saveCreds, redis, botId)
   await bot.init()
