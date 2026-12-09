@@ -212,6 +212,14 @@ export function linkPreviewUrlFromText(text: string): { matchedText: string, fet
 export function retryMessageContent(stored: UiMessage | undefined, key: WAMessageKey): WAMessageContent | undefined {
   if (!stored?.raw?.message) return undefined
   if (Boolean(stored.fromMe) !== Boolean(key.fromMe)) return undefined
+  // A message the user deleted must not come back through a retry receipt.
+  if (stored.deleted) return undefined
+  // What we keep for a view-once message is the *unwrapped* content: re-sending that
+  // would deliver a view-once photo as an ordinary one.
+  if (stored.viewOnce) return undefined
+  // `raw` is the payload as it first arrived. An edit replaced the text or media, so
+  // re-sending `raw` would restore content the sender already changed.
+  if (stored.edited) return undefined
   return stored.raw.message
 }
 
@@ -338,6 +346,11 @@ export class Bot {
   sockStarting = false
   /** Set when the next attempt needs a new socket (a 405 repair changes the announced WA version). */
   rebuildSock = false
+  /**
+   * Resolves once the WhatsApp identity owning the stored conversations is settled.
+   * Nothing may be recorded before it: on an account change the store is being deleted.
+   */
+  historyOwnerReady: Promise<void> = Promise.resolve()
   statusTimer: NodeJS.Timeout | undefined
   transcriptionCache: Map<string, string>
   linkPreviewCache: Map<string, { expiresAt: number, promise: Promise<WAUrlInfo | undefined> }>
@@ -969,7 +982,10 @@ export class Bot {
       try {
         await this.deleteStoredHistory()
       } catch (error: any) {
-        console.error(`${this.label}: failed dropping another account's history`, error?.message || error)
+        // The old conversations are still in Redis. Recording the new owner now would
+        // make them look like this account's - and nothing would ever retry the delete.
+        console.error(`${this.label}: failed dropping another account's history, keeping the recorded owner so it retries`, error?.message || error)
+        return
       }
       this.clearHistoryInMemory()
       this.events?.emit('event', { type: 'account-purged', bot: this.authKey })
@@ -3022,6 +3038,14 @@ export class Bot {
 
   private async openSock() {
     if (!this.enabled) return
+    // The slot may still hold another account's conversations (history is kept across an
+    // automatic logout). Settle that before the socket exists, so nothing this
+    // connection delivers can be written into a store that is about to be deleted.
+    const knownIdentity = this.state?.creds?.me?.id
+    if (knownIdentity) {
+      await this.adoptHistoryOwner(knownIdentity).catch(error =>
+        console.error(`${this.label}: history owner check failed`, error?.message || error))
+    }
     const version = resolveWaVersion()
     const sock = makeWASocket({
       version,
@@ -3046,7 +3070,13 @@ export class Bot {
       getMessage: async (key: WAMessageKey) => {
         const jid = this.contactCache.keyRemoteJid(key)
         if (!jid || !key.id) return undefined
-        const stored = await this.messageStore.getStoredMessage(jid, key.id).catch(() => undefined)
+        let stored = await this.messageStore.getStoredMessage(jid, key.id).catch(() => undefined)
+        if (!stored && isLidJid(key.remoteJid)) {
+          // The retry key may name the chat only by its LID form; the message was stored
+          // under the phone jid, so try that before giving up.
+          const phone = await this.contactCache.resolveLidToPhone(key.remoteJid!).catch(() => undefined)
+          if (phone) stored = await this.messageStore.getStoredMessage(phone, key.id).catch(() => undefined)
+        }
         return retryMessageContent(stored, key)
       }
     })
@@ -3074,9 +3104,12 @@ export class Bot {
       if (connection === 'open') {
         if (sock !== this.sock) return
         this.id = sock.user?.id || this.id
-        // Before anything is written under this identity: it may be a different account.
-        this.adoptHistoryOwner(sock.user?.id).catch(err =>
-          console.error(`${this.label}: history owner check failed`, err?.message || err))
+        // A pairing that starts from nothing has no identity to check before connecting,
+        // so settle the owner here - awaited, and before the open work below, so a flush
+        // that also carries this connection's first messages finds the right store.
+        this.historyOwnerReady = this.adoptHistoryOwner(sock.user?.id || this.state?.creds?.me?.id)
+          .catch(err => console.error(`${this.label}: history owner check failed`, err?.message || err))
+        await this.historyOwnerReady
         this.connection = 'open'
         this.qr = ''
         this.reconnectAttempts = 0
@@ -3212,7 +3245,10 @@ export class Bot {
 
     console.log(`${this.label}: WA Web version ${waVersionLabel(version)}${WA_WEB_VERSION_OVERRIDE ? ' (WA_WEB_VERSION)' : escalatedWaVersion ? ' (escalated after 405)' : ' (bundled)'}`)
 
-    sock.ev.on('messaging-history.set', ({ chats, contacts, messages, lidPnMappings, syncType, peerDataRequestSessionId }) => {
+    sock.ev.on('messaging-history.set', async ({ chats, contacts, messages, lidPnMappings, syncType, peerDataRequestSessionId }) => {
+      // History chunks may arrive in the same flush as an account change: never write
+      // them into a store that is still being deleted.
+      await this.historyOwnerReady
       for (const mapping of lidPnMappings || []) {
         if (!mapping.lid || !mapping.pn) continue
         const phone = normalizePhoneJid(mapping.pn)
@@ -3461,6 +3497,8 @@ export class Bot {
    * and a restart during that wait lost the tail of the batch.
    */
   async handleUpsertBatch(messages: WAMessage[], type: string) {
+    // Nothing may be recorded before the owning identity is settled (see adoptHistoryOwner).
+    await this.historyOwnerReady
     const withContent: WAMessage[] = []
     for (const m of messages) {
       this.processFullHistoryResponse(m)

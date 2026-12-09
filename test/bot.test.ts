@@ -2522,6 +2522,12 @@ test('answers a retry receipt from the store, only for what this account sent', 
   // Nothing stored, or stored without the original payload, cannot be re-sent.
   assert.equal(retryMessageContent(undefined, { id: 'm1', fromMe: true }), undefined)
   assert.equal(retryMessageContent({ id: 'm1', fromMe: true } as any, { id: 'm1', fromMe: true }), undefined)
+  // Deleted: the user's delete must not be undone by a retry.
+  assert.equal(retryMessageContent({ ...stored, deleted: true }, { id: 'm1', fromMe: true }), undefined)
+  // View-once: `raw` holds the unwrapped content, which would re-send it as a plain photo.
+  assert.equal(retryMessageContent({ ...stored, viewOnce: true }, { id: 'm1', fromMe: true }), undefined)
+  // Edited: `raw` is the pre-edit payload, so re-sending it would restore the old text.
+  assert.equal(retryMessageContent({ ...stored, edited: true }, { id: 'm1', fromMe: true }), undefined)
 })
 
 test('stores a whole batch before transcribing any voice note in it', async () => {
@@ -2545,4 +2551,65 @@ test('stores a whole batch before transcribing any voice note in it', async () =
     'record:voice', 'record:text', 'record:undecrypted',
     'transcribe:voice', 'transcribe:text'
   ], 'a slow transcription cannot hold the rest of an acknowledged batch out of the store')
+})
+
+
+test('the owner is not recorded when the old history could not be deleted', async () => {
+  const writes: string[] = []
+  const events: any[] = []
+  const bot: any = Object.assign(Object.create(Bot.prototype), {
+    authKey: 'auth',
+    label: 'test',
+    health: botHealth(),
+    historyOwnerKey: 'ui:auth:history-owner',
+    connectionEnabledKey: 'ui:auth:connection-enabled',
+    redis: {
+      get: async () => '972501234567',
+      set: async (key: string, value: string) => { writes.push(`${key}=${value}`); return 'OK' },
+      scan: async () => ['0', ['ui:auth:message:stale']],
+      unlink: async () => { throw new Error('redis unavailable') }
+    },
+    chats: new Map([['chat@s.whatsapp.net', {}]]),
+    messages: new Map([['chat@s.whatsapp.net', [{ id: 'm1' }]]]),
+    contacts: new Map(),
+    lidToPhone: new Map(),
+    healedGroups: new Map(),
+    pendingChatSettings: new Map(),
+    transcriptionCache: new Map(),
+    linkPreviewCache: new Map(),
+    callPeers: new Map(),
+    avatarLoads: new Map(),
+    avatarFailures: new Map(),
+    avatarQueue: [],
+    avatarActive: 0,
+    events: { emit: (_name: string, payload: any) => events.push(payload) }
+  })
+
+  await Bot.prototype.adoptHistoryOwner.call(bot, '972509999999:3@s.whatsapp.net')
+
+  // The other account's conversations are still in Redis, so the slot must keep saying
+  // they belong to it - otherwise they would look like this account's and never be deleted.
+  assert.deepEqual(writes, [], 'the recorded owner stays put so the delete is retried')
+  assert.equal(bot.health.historyResets, 1)
+  assert.deepEqual(events, [], 'the UI is not told to drop chats that are still stored')
+})
+
+test('an incoming batch waits for the account-change transition before recording', async () => {
+  const order: string[] = []
+  let releaseOwner: () => void = () => {}
+  const bot: any = Object.assign(Object.create(Bot.prototype), {
+    label: 'test',
+    historyOwnerReady: new Promise<void>(resolve => { releaseOwner = resolve }),
+    processFullHistoryResponse: () => {},
+    recordBaileysMessage: (m: any) => order.push('record:' + m.key.id),
+    handleAudioTranscription: async (m: any) => { order.push('transcribe:' + m.key.id) }
+  })
+
+  const handled = Bot.prototype.handleUpsertBatch.call(bot, [{ key: { id: 'm1' }, message: { conversation: 'hi' } }], 'notify')
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.deepEqual(order, [], 'nothing is written while the owning identity is unsettled')
+
+  releaseOwner()
+  await handled
+  assert.deepEqual(order, ['record:m1', 'transcribe:m1'])
 })
