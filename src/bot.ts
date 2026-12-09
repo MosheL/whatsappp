@@ -3244,18 +3244,11 @@ export class Bot {
       this.events.emit('event', { type: 'chat', bot: this.authKey, chat })
     })
 
-    sock.ev.on('presence.update', async ({ id, to, presences }) => {
+    // Baileys reports the chat as `id` (the peer in a 1:1, the group in a group); it
+    // used to also carry `to`, which upstream has dropped.
+    sock.ev.on('presence.update', async ({ id, presences }) => {
       if (!id) return
       let chat = this.chats.get(id)
-      if (!chat) {
-        if (to) {
-          chat = this.chats.get(to)
-          if (!chat) {
-            const phoneJid = this.contactCache.findChatByLid(to)
-            if (phoneJid) chat = this.chats.get(phoneJid)
-          }
-        }
-      }
       if (!chat) {
         const phoneJid = this.contactCache.findChatByLid(id)
         if (phoneJid) chat = this.chats.get(phoneJid)
