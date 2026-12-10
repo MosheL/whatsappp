@@ -349,8 +349,14 @@ export class Bot {
   /**
    * Resolves once the WhatsApp identity owning the stored conversations is settled.
    * Nothing may be recorded before it: on an account change the store is being deleted.
+   * Installed before every connection, so events that arrive before `open` wait too.
    */
   historyOwnerReady: Promise<void> = Promise.resolve()
+  /** False when the owner check could not complete: records are not written then. */
+  historyOwnerOk = true
+  /** True while a pairing has yet to reveal which account it is. */
+  historyOwnerPending = false
+  private settleHistoryOwner: (() => void) | undefined
   statusTimer: NodeJS.Timeout | undefined
   transcriptionCache: Map<string, string>
   linkPreviewCache: Map<string, { expiresAt: number, promise: Promise<WAUrlInfo | undefined> }>
@@ -382,6 +388,9 @@ export class Bot {
     /** Stored history dropped because a different WhatsApp identity paired next. */
     historyResets: 0,
     lastHistoryResetReason: '',
+    /** Incoming work skipped because the stored history's owner could not be settled. */
+    historyOwnerFailures: 0,
+    lastHistoryOwnerError: '',
     /** Redis client errors (connection lost, OOM on write, ACL denial). */
     redisErrors: 0,
     lastRedisError: '',
@@ -673,6 +682,9 @@ export class Bot {
   }
 
   async getMessages(jid: string, limit = MEMORY_MESSAGE_LIMIT, before?: number, after?: number): Promise<UiMessage[]> {
+    // Reads wait for the owner check too: a UI refresh during an account change would
+    // otherwise mix the two accounts' conversations.
+    await this.historyOwnerReady
     jid = this.contactCache.canonicalJid(jid)
     const safeLimit = Math.max(1, Math.min(limit, 500))
     const indexKey = this.messageIndexKey(jid)
@@ -700,6 +712,7 @@ export class Bot {
    * `max` is an optional safety cap applied to the newest chunk.
    */
   async getAllMessages(jid: string, max?: number): Promise<UiMessage[]> {
+    await this.historyOwnerReady
     jid = this.contactCache.canonicalJid(jid)
     const indexKey = this.messageIndexKey(jid)
     const PAGE_SIZE = 500
@@ -736,6 +749,7 @@ export class Bot {
    * so the UI can show the context surrounding a search hit.
    */
   async getMessagesAround(jid: string, messageId: string, limit = 40): Promise<{ messages: UiMessage[], hasOlder: boolean, hasNewer: boolean }> {
+    await this.historyOwnerReady
     jid = this.contactCache.canonicalJid(jid)
     const indexKey = this.messageIndexKey(jid)
     const anchor = await this.messageStore.getStoredMessage(jid, messageId)
@@ -765,6 +779,7 @@ export class Bot {
    * Returns lightweight rows (no `raw`/media) enriched with chat metadata.
    */
   async searchMessages(query: string, opts: { chatJid?: string, limit?: number, maxScan?: number } = {}): Promise<{ results: any[], truncated: boolean }> {
+    await this.historyOwnerReady
     const q = String(query || '').trim().toLowerCase()
     if (!q) return { results: [], truncated: false }
     const limit = Math.max(1, Math.min(Number(opts.limit) || 50, 200))
@@ -968,7 +983,7 @@ export class Bot {
     try {
       stored = await this.redis.get(this.historyOwnerKey)
     } catch (error: any) {
-      console.error(`${this.label}: failed reading the stored history owner`, error?.message || error)
+      this.recordHistoryOwnerFailure('reading the stored history owner', error)
       return
     }
     if (stored && stored !== owner) {
@@ -984,7 +999,7 @@ export class Bot {
       } catch (error: any) {
         // The old conversations are still in Redis. Recording the new owner now would
         // make them look like this account's - and nothing would ever retry the delete.
-        console.error(`${this.label}: failed dropping another account's history, keeping the recorded owner so it retries`, error?.message || error)
+        this.recordHistoryOwnerFailure('dropping another account\'s history', error)
         return
       }
       this.clearHistoryInMemory()
@@ -992,8 +1007,49 @@ export class Bot {
     }
     if (stored !== owner) {
       await this.redis.set(this.historyOwnerKey, owner).catch((error: any) =>
-        console.error(`${this.label}: failed storing the history owner`, error?.message || error))
+        this.recordHistoryOwnerFailure('storing the history owner', error))
     }
+    this.historyOwnerOk = true
+    this.health.lastHistoryOwnerError = ''
+  }
+
+  /** The store's owner is unknown: keep writes out of it until a later check settles it. */
+  private recordHistoryOwnerFailure(what: string, error: any) {
+    this.historyOwnerOk = false
+    this.health.lastHistoryOwnerError = `${what}: ${error?.message || error}`
+    console.error(`${this.label}: could not settle the stored history's owner (${what}) - not recording until it does`, error?.message || error)
+  }
+
+  /**
+   * Installed before a connection exists, so a flush that carries the account change
+   * and this connection's first messages cannot record them into a store still being
+   * deleted. Settled by the check, or by the connection ending without one.
+   */
+  private startHistoryOwnerGate() {
+    this.finishHistoryOwnerGate()
+    this.historyOwnerReady = new Promise<void>(resolve => { this.settleHistoryOwner = resolve })
+    this.historyOwnerOk = true
+    this.historyOwnerPending = false
+  }
+
+  private finishHistoryOwnerGate() {
+    const settle = this.settleHistoryOwner
+    this.settleHistoryOwner = undefined
+    settle?.()
+  }
+
+  /** Waits for the owner check and reports whether the store may be written to. */
+  private async waitForHistoryOwner(): Promise<boolean> {
+    await this.historyOwnerReady
+    return this.historyOwnerOk
+  }
+
+  private skipUnsettledHistory(count: number, what: string) {
+    this.health.historyOwnerFailures += 1
+    console.warn(`${this.label}: skipping ${count} ${what} - the stored history's owner is unsettled`, {
+      reason: this.health.lastHistoryOwnerError,
+      skipped: this.health.historyOwnerFailures
+    })
   }
 
   async markRead(jid: string) {
@@ -1652,6 +1708,12 @@ export class Bot {
   // startup so pending messages survive restarts.
   async flushScheduledMessages() {
     if (!this.sock) return
+    // A send reads stored history (its quoted context) and writes to the same account:
+    // hold it until the owner is settled, and drop this tick if it could not be.
+    if (!await this.waitForHistoryOwner()) {
+      this.skipUnsettledHistory(1, 'scheduled send tick')
+      return
+    }
     const now = Date.now()
     const rows = await this.redis.zrangebyscore(this.scheduledQueueKey, 0, now)
     for (const row of rows) {
@@ -3040,11 +3102,17 @@ export class Bot {
     if (!this.enabled) return
     // The slot may still hold another account's conversations (history is kept across an
     // automatic logout). Settle that before the socket exists, so nothing this
-    // connection delivers can be written into a store that is about to be deleted.
+    // connection delivers can be written into a store that is about to be deleted. A
+    // pairing from nothing has no identity to check yet, so its gate opens at `open`
+    // instead - a gate held through the QR wait would block reads for minutes.
     const knownIdentity = this.state?.creds?.me?.id
     if (knownIdentity) {
+      this.startHistoryOwnerGate()
       await this.adoptHistoryOwner(knownIdentity).catch(error =>
-        console.error(`${this.label}: history owner check failed`, error?.message || error))
+        this.recordHistoryOwnerFailure('checking the history owner before connecting', error))
+      this.finishHistoryOwnerGate()
+    } else {
+      this.historyOwnerPending = true
     }
     const version = resolveWaVersion()
     const sock = makeWASocket({
@@ -3104,12 +3172,17 @@ export class Bot {
       if (connection === 'open') {
         if (sock !== this.sock) return
         this.id = sock.user?.id || this.id
-        // A pairing that starts from nothing has no identity to check before connecting,
-        // so settle the owner here - awaited, and before the open work below, so a flush
-        // that also carries this connection's first messages finds the right store.
-        this.historyOwnerReady = this.adoptHistoryOwner(sock.user?.id || this.state?.creds?.me?.id)
-          .catch(err => console.error(`${this.label}: history owner check failed`, err?.message || err))
-        await this.historyOwnerReady
+        // A pairing that starts from nothing is the one case where the identity only
+        // exists now. Settle it here - awaited, and before the status says "open" - so a
+        // flush carrying this connection's first messages finds the right store.
+        if (this.historyOwnerPending) {
+          this.historyOwnerPending = false
+          // Closed now, for the time the check takes: the identity only exists at this point.
+          this.startHistoryOwnerGate()
+          await this.adoptHistoryOwner(sock.user?.id || this.state?.creds?.me?.id)
+            .catch(err => this.recordHistoryOwnerFailure('checking the history owner on pairing', err))
+          this.finishHistoryOwnerGate()
+        }
         this.connection = 'open'
         this.qr = ''
         this.reconnectAttempts = 0
@@ -3175,6 +3248,9 @@ export class Bot {
         // Note there is no `sock.end()` here: on the managed lifecycle the socket is
         // reusable, and ending it would destroy the emitter (dropping buffered events)
         // instead of letting the close handler reconnect it.
+        // Nothing more can arrive on this connection: release anything waiting on the
+        // owner check (a pairing that never opened would otherwise hold writes forever).
+        this.finishHistoryOwnerGate()
 
         let shouldLogout = unlinked
         if (sessionLooksBroken) {
@@ -3202,6 +3278,11 @@ export class Bot {
           } catch (purgeError: any) {
             console.error(`${this.label}: failed purging unlinked account data`, purgeError.message)
           }
+          // The credentials were replaced. This socket still carries caches keyed to the
+          // old session (send-retry counters, device lists, the media host), so it must
+          // not be reused: the next attempt builds a new one. Ordinary transport drops
+          // still reconnect in place.
+          this.rebuildSock = true
         }
 
         // Closed from the UI on purpose: keep the session, but stop reconnecting.
@@ -3248,7 +3329,10 @@ export class Bot {
     sock.ev.on('messaging-history.set', async ({ chats, contacts, messages, lidPnMappings, syncType, peerDataRequestSessionId }) => {
       // History chunks may arrive in the same flush as an account change: never write
       // them into a store that is still being deleted.
-      await this.historyOwnerReady
+      if (!await this.waitForHistoryOwner()) {
+        this.skipUnsettledHistory(messages.length, 'history chunk message(s)')
+        return
+      }
       for (const mapping of lidPnMappings || []) {
         if (!mapping.lid || !mapping.pn) continue
         const phone = normalizePhoneJid(mapping.pn)
@@ -3497,8 +3581,12 @@ export class Bot {
    * and a restart during that wait lost the tail of the batch.
    */
   async handleUpsertBatch(messages: WAMessage[], type: string) {
-    // Nothing may be recorded before the owning identity is settled (see adoptHistoryOwner).
-    await this.historyOwnerReady
+    // Nothing may be recorded before the owning identity is settled (see adoptHistoryOwner):
+    // a message written into a store that is about to be deleted is a message lost.
+    if (!await this.waitForHistoryOwner()) {
+      this.skipUnsettledHistory(messages.length, 'incoming message(s)')
+      return
+    }
     const withContent: WAMessage[] = []
     for (const m of messages) {
       this.processFullHistoryResponse(m)

@@ -1792,6 +1792,8 @@ function botHealth() {
     lastPurgeKeptHistory: false,
     historyResets: 0,
     lastHistoryResetReason: '',
+    historyOwnerFailures: 0,
+    lastHistoryOwnerError: '',
     redisErrors: 0,
     lastRedisError: '',
     lastRedisErrorAt: 0,
@@ -2532,12 +2534,14 @@ test('answers a retry receipt from the store, only for what this account sent', 
 
 test('stores a whole batch before transcribing any voice note in it', async () => {
   const order: string[] = []
-  const fakeBot: any = {
+  const fakeBot: any = Object.assign(Object.create(Bot.prototype), {
     label: 'test',
+    historyOwnerReady: Promise.resolve(),
+    historyOwnerOk: true,
     processFullHistoryResponse: () => {},
     recordBaileysMessage: (m: any) => order.push('record:' + m.key.id),
     handleAudioTranscription: async (m: any) => { order.push('transcribe:' + m.key.id) }
-  }
+  })
 
   const batch: any[] = [
     { key: { id: 'voice' }, message: { audioMessage: { ptt: true } } },
@@ -2599,6 +2603,7 @@ test('an incoming batch waits for the account-change transition before recording
   let releaseOwner: () => void = () => {}
   const bot: any = Object.assign(Object.create(Bot.prototype), {
     label: 'test',
+    historyOwnerOk: true,
     historyOwnerReady: new Promise<void>(resolve => { releaseOwner = resolve }),
     processFullHistoryResponse: () => {},
     recordBaileysMessage: (m: any) => order.push('record:' + m.key.id),
@@ -2612,4 +2617,67 @@ test('an incoming batch waits for the account-change transition before recording
   releaseOwner()
   await handled
   assert.deepEqual(order, ['record:m1', 'transcribe:m1'])
+})
+
+
+test('nothing is recorded while the history owner check has failed', async () => {
+  const order: string[] = []
+  const bot: any = Object.assign(Object.create(Bot.prototype), {
+    label: 'test',
+    health: botHealth(),
+    historyOwnerReady: Promise.resolve(),
+    historyOwnerOk: false,
+    processFullHistoryResponse: () => {},
+    recordBaileysMessage: (m: any) => order.push('record:' + m.key.id),
+    handleAudioTranscription: async (m: any) => { order.push('transcribe:' + m.key.id) }
+  })
+
+  await Bot.prototype.handleUpsertBatch.call(bot, [{ key: { id: 'm1' }, message: { conversation: 'hi' } }], 'notify')
+
+  // The store may be another account's, or one that is about to be deleted: writing
+  // into it either mixes accounts or loses the message when the delete lands.
+  assert.deepEqual(order, [])
+  assert.equal(bot.health.historyOwnerFailures, 1)
+})
+
+test('a scheduled send is dropped for the tick when the owner is unsettled', async () => {
+  const sent: string[] = []
+  const bot: any = Object.assign(Object.create(Bot.prototype), {
+    label: 'test',
+    health: botHealth(),
+    sock: {},
+    historyOwnerReady: Promise.resolve(),
+    historyOwnerOk: false,
+    scheduledQueueKey: 'ui:auth:scheduled',
+    redis: { zrangebyscore: async () => { sent.push('read'); return [] } },
+    events: { emit: () => {} }
+  })
+
+  await Bot.prototype.flushScheduledMessages.call(bot)
+
+  assert.deepEqual(sent, [], 'the queue is not even read while ownership is unknown')
+  assert.equal(bot.health.historyOwnerFailures, 1)
+})
+
+test('the owner gate is installed before the connection and always settles', async () => {
+  const bot: any = Object.assign(Object.create(Bot.prototype), { label: 'test' })
+
+  Bot.prototype.startHistoryOwnerGate.call(bot)
+  let settled = false
+  bot.historyOwnerReady.then(() => { settled = true })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(settled, false, 'recording waits while the check is in flight')
+
+  Bot.prototype.finishHistoryOwnerGate.call(bot)
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(settled, true)
+
+  // A second connection must not leave the first gate hanging forever.
+  Bot.prototype.startHistoryOwnerGate.call(bot)
+  const first = bot.historyOwnerReady
+  Bot.prototype.startHistoryOwnerGate.call(bot)
+  let firstSettled = false
+  first.then(() => { firstSettled = true })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(firstSettled, true, 'the superseded gate is released')
 })
